@@ -248,6 +248,67 @@ func TestEnvCmd_jsonFormat(t *testing.T) {
 	}
 }
 
+// TestEnvCmd_valueFormatPrintsOnlyTheValue is what a sandbox credential
+// command needs: stdout is the secret itself, so no export syntax, quotes or
+// JSON may reach it.
+func TestEnvCmd_valueFormatPrintsOnlyTheValue(t *testing.T) {
+	sock := startBrokerRoutes(t, []credproxy.Route{
+		{Path: "/fireworks", Provider: &envProvider{body: `{"env":{"FIREWORKS_API_KEY":"fw-secret"}}`}},
+	}, nil)
+
+	stdout, stderr, err := runEnv(t, sock, "--route", "fireworks", "--format", "value")
+	if err != nil {
+		t.Fatalf("runEnvCmd: %v (stderr: %s)", err, stderr)
+	}
+	if stdout != "fw-secret\n" {
+		t.Errorf("stdout = %q, want the value alone", stdout)
+	}
+}
+
+func TestEnvCmd_valueFormatRefusesAnAmbiguousSelection(t *testing.T) {
+	sock := startBrokerRoutes(t, []credproxy.Route{
+		{Path: "/two", Provider: &envProvider{body: `{"env":{"A_TOKEN":"a","B_TOKEN":"b"}}`}},
+	}, nil)
+
+	stdout, _, err := runEnv(t, sock, "--route", "two", "--format", "value")
+	if err == nil {
+		t.Fatal("expected an error rather than picking one of two variables")
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want nothing", stdout)
+	}
+}
+
+func TestEnvCmd_valueFormatRefusesAnEmptyValue(t *testing.T) {
+	sock := startBrokerRoutes(t, []credproxy.Route{
+		{Path: "/fireworks", Provider: &envProvider{body: `{"env":{"FIREWORKS_API_KEY":""}}`}},
+	}, nil)
+
+	stdout, _, err := runEnv(t, sock, "--route", "fireworks", "--format", "value")
+	if err == nil {
+		t.Fatal("expected an error for an empty value")
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want nothing", stdout)
+	}
+}
+
+// TestEnvCmd_valueFormatFailsWithoutABroker holds the difference from the
+// shell-startup formats: they stay quiet (empty stdout, exit 0) so a broken
+// eval cannot cost the user their shell; a single-value caller must instead
+// see an error, because empty stdout would be stored as the credential.
+func TestEnvCmd_valueFormatFailsWithoutABroker(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "missing.sock")
+
+	stdout, _, err := runEnv(t, sock, "--format", "value")
+	if err == nil {
+		t.Fatal("expected an error when the broker is absent")
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want nothing", stdout)
+	}
+}
+
 func TestEnvCmd_bearerAuth(t *testing.T) {
 	tokens := []credproxy.TokenAuth{{Token: "tok-1", ID: "client-a"}}
 	sock := startBrokerRoutes(t, []credproxy.Route{

@@ -401,7 +401,7 @@ eval "$(credproxy env --token-file ~/.config/credproxyd/token)"
 ```
 
 ```
-credproxy env [--socket S] [--server-executable F] [--token-file F] [--route R]... [--format sh|json] [--timeout-sec N]
+credproxy env [--socket S] [--server-executable F] [--token-file F] [--route R]... [--format sh|json|value] [--timeout-sec N]
 ```
 
 - `--socket` defaults to the per-user broker socket on Unix and the
@@ -416,10 +416,17 @@ credproxy env [--socket S] [--server-executable F] [--token-file F] [--route R].
   newlines, spaces, `$(...)`, backticks and backslashes survive `eval` verbatim.
   A variable whose name is not a plain identifier is dropped rather than quoted.
 - `--format json` prints `{"env":{...}}`, the same schema as `resolve`.
+- `--format value` prints the value of the one selected variable and nothing
+  else, for a caller that reads stdout as the credential itself (for example a
+  sandbox credential command). Exactly one variable must be selected: without
+  `--route` the merged map is refused, and an empty value is an error, so a
+  wrong or empty selection never reaches the caller as output.
 
 **Degrades quietly by design.** A missing socket, an unreachable broker, an
 absent token file, or a route that fails with a typed `reason` never produce
 output on stdout and never a non-zero exit — the other routes still export.
+`--format value` is the exception: it implies `--strict`, because an empty
+stdout would be stored by such a caller as the credential.
 This runs in shell startup, where a hard failure costs the user their shell
 rather than one credential. Diagnostics go to stderr and name only the route and
 the reason; values reach stdout and nowhere else — not argv, not the log, not an

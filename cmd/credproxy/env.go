@@ -83,7 +83,7 @@ func parseEnvOptions(args []string, stderr io.Writer) (envOptions, error) {
 	socket := fs.String("socket", "", "credproxyd Unix socket or named-pipe endpoint")
 	serverExecutable := fs.String("server-executable", "", "expected protected credproxyd executable on Windows")
 	tokenFile := fs.String("token-file", "", "file containing the bearer token (optional)")
-	format := fs.String("format", "sh", "output format: sh or json")
+	format := fs.String("format", "sh", "output format: sh, json or value")
 	strict := fs.Bool("strict", false, "fail if the broker or any selected env route is unavailable")
 	timeoutSec := fs.Int("timeout-sec", 10, "broker request timeout in seconds")
 	var routes routeList
@@ -92,8 +92,14 @@ func parseEnvOptions(args []string, stderr io.Writer) (envOptions, error) {
 	if err := fs.Parse(args); err != nil {
 		return envOptions{}, err
 	}
-	if *format != "sh" && *format != "json" {
-		return envOptions{}, fmt.Errorf("--format must be sh or json")
+	if *format != "sh" && *format != "json" && *format != "value" {
+		return envOptions{}, fmt.Errorf("--format must be sh, json or value")
+	}
+	// A single-value caller reads stdout as the credential itself, so the quiet
+	// shell-startup behavior (empty stdout, exit 0) would hand it an empty
+	// secret. Failures must reach it as an error instead.
+	if *format == "value" {
+		*strict = true
 	}
 	for _, r := range routes {
 		if !validRouteName(r) {
@@ -250,6 +256,9 @@ func collectRouteEnv(ctx context.Context, endpoint, expectedExe, token string, t
 // writeEnv prints the merged map. Values reach stdout and nowhere else: not
 // argv, not the log, not a diagnostic.
 func writeEnv(stdout, stderr io.Writer, format string, env map[string]string) error {
+	if format == "value" {
+		return writeValue(stdout, env)
+	}
 	if format == "json" {
 		return json.NewEncoder(stdout).Encode(struct {
 			Env map[string]string `json:"env"`
@@ -267,6 +276,24 @@ func writeEnv(stdout, stderr io.Writer, format string, env map[string]string) er
 	sort.Strings(names)
 	for _, name := range names {
 		if _, err := fmt.Fprintf(stdout, "export %s=%s\n", name, shellQuote(env[name])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeValue prints the value of the one selected variable, raw. A caller such
+// as a sandbox credential command reads stdout as the secret, so selecting the
+// wrong number of variables or printing an empty value is an error, not output.
+func writeValue(stdout io.Writer, env map[string]string) error {
+	if len(env) != 1 {
+		return fmt.Errorf("--format value needs exactly one variable, got %d; select one --route", len(env))
+	}
+	for name, value := range env {
+		if value == "" {
+			return fmt.Errorf("route returned an empty value for %s", name)
+		}
+		if _, err := fmt.Fprintln(stdout, value); err != nil {
 			return err
 		}
 	}
