@@ -2,7 +2,7 @@
 id: change-20261205-env-format-value
 kind: change
 title: Print one route value for callers that read stdout as the credential
-status: active
+status: done
 created: '2026-12-05'
 profile: sdd@1
 intent: A consumer that takes stdout as the secret itself (a sandbox credential command)
@@ -39,6 +39,15 @@ members:
 - role: verification
   path: changes/change-20261205-env-format-value/verification.md
   required: true
+evidence_refs:
+- type: test
+  ref: go test ./...
+- type: test
+  ref: go test ./architecture
+- type: test
+  ref: go test ./cmd/credproxy/ -run TestEnvCmd_valueFormat
+- type: command
+  ref: go vet ./cmd/credproxy
 promotion:
 - action: none
   reason: A format inside the existing env delivery surface; no responsibility, boundary
@@ -52,8 +61,12 @@ source_paths:
 - cmd/credproxy/env.go
 - cmd/credproxy/env_test.go
 - README.md
-summary: env に --format value を足し、1 変数の値だけを stdout に出す。選択の誤り・空値・broker
-  不達はエラーにする。
+summary: env に --format value を足し、1 変数の値だけを stdout に出す。選択の誤り・空値・broker 不達はエラーにする。
+updated: '2026-12-05'
+promotion_applied_at: '2026-12-05T11:10:18.509209+00:00'
+closure:
+  closed_at: '2026-12-05T11:10:25.609945+00:00'
+  content_hash: sha256:a58470abf037f684a7171671ed6d7d34e44e0c4d4f3cd65c79130ee5e08ab8ec
 ---
 
 ## Summary
