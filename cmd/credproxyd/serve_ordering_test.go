@@ -23,7 +23,7 @@ func TestServeBindsBeforeTheStoreIsReady(t *testing.T) {
 	_ = probe.Close()
 	socket := filepath.Join(dir, "broker.sock")
 	cfgPath := filepath.Join(dir, "config.toml")
-	body := "resolve_timeout_sec = 5\nmax_stale_sec = 0\nlisten_unix = \"" + socket + "\"\n"
+	body := "resolve_timeout_sec = 5\nmax_stale_sec = 0\nmax_concurrent_resolutions = 4\nlisten_unix = \"" + socket + "\"\n"
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

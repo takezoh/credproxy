@@ -14,6 +14,7 @@ import (
 	"github.com/takezoh/credproxy/cmd/credproxyd/admin"
 	"github.com/takezoh/credproxy/cmd/credproxyd/config"
 	"github.com/takezoh/credproxy/cmd/credproxyd/providers/script"
+	"github.com/takezoh/credproxy/core/budget"
 	"github.com/takezoh/credproxy/credproxy"
 	"github.com/takezoh/credproxy/providers/onepassword"
 )
@@ -159,10 +160,7 @@ func buildRoutes(cfgRoutes []config.Route, stores *storeRef, ceiling time.Durati
 	for _, r := range cfgRoutes {
 		// The daemon-wide budget is a ceiling for every provider, including
 		// script hooks, so one route cannot outwait the caller on its own.
-		timeout := time.Duration(r.HookTimeoutSec) * time.Second
-		if ceiling > 0 && (timeout == 0 || timeout > ceiling) {
-			timeout = ceiling
-		}
+		timeout := budget.ClampTimeout(ceiling, time.Duration(r.HookTimeoutSec)*time.Second)
 		var provider credproxy.Provider = script.New(
 			trimPrefix(r.Path),
 			r.CredentialCommand,
@@ -189,27 +187,11 @@ func buildRoutes(cfgRoutes []config.Route, stores *storeRef, ceiling time.Durati
 // cache only. The shortest TTL wins, clamped so that a misconfiguration cannot
 // turn into a request storm.
 func refreshInterval(credentials []config.Credential) time.Duration {
-	shortest := time.Duration(0)
+	ttls := make([]time.Duration, 0, len(credentials))
 	for _, item := range credentials {
-		if item.TTLSec <= 0 {
-			continue
-		}
-		ttl := time.Duration(item.TTLSec) * time.Second
-		if shortest == 0 || ttl < shortest {
-			shortest = ttl
-		}
+		ttls = append(ttls, time.Duration(item.TTLSec)*time.Second)
 	}
-	if shortest == 0 {
-		return 0
-	}
-	every := shortest / 2
-	if every < time.Minute {
-		every = time.Minute
-	}
-	if every > 30*time.Minute {
-		every = 30 * time.Minute
-	}
-	return every
+	return budget.RefreshInterval(ttls)
 }
 
 // refreshAll replaces each credential on its own lock. A failure is logged and
@@ -269,25 +251,25 @@ func initializeStore(cfg *config.Config) (*onepassword.Provider, error) {
 // credential, so a burst of expiries cannot stampede the provider. Waiting for a
 // slot is bounded by the caller's context and does not eat the resolve budget.
 type limitedResolver struct {
-	next  onepassword.Resolver
-	slots chan struct{}
+	next    onepassword.Resolver
+	limiter *budget.Limiter
 }
 
 func newLimitedResolver(next onepassword.Resolver, limit int) onepassword.Resolver {
 	if limit <= 0 {
 		return next
 	}
-	return &limitedResolver{next: next, slots: make(chan struct{}, limit)}
+	return &limitedResolver{next: next, limiter: budget.NewLimiter(limit)}
 }
 
 func (r *limitedResolver) Resolve(ctx context.Context, ref string) (string, error) {
-	select {
-	case r.slots <- struct{}{}:
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-	defer func() { <-r.slots }()
-	return r.next.Resolve(ctx, ref)
+	var value string
+	err := r.limiter.Do(ctx, func() error {
+		resolved, err := r.next.Resolve(ctx, ref)
+		value = resolved
+		return err
+	})
+	return value, err
 }
 
 // timeoutResolver bounds every provider resolution with the daemon-wide budget.

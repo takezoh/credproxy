@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"os/exec"
 	"strings"
 	"time"
 
-	"github.com/takezoh/credproxy/internal/childproc"
+	"github.com/takezoh/credproxy/adapter/process"
+	"github.com/takezoh/credproxy/core/failure"
+	"github.com/takezoh/credproxy/port"
 )
 
 const (
@@ -47,6 +48,12 @@ type tokenResponse struct {
 // observed via materialize's error path and the periodic refresh sweep, not the
 // endpoint (see adr-20260715-credproxy-metadata-handler-async-materialize).
 func metadataHandler(account, serviceAccount, project string, materialize func(context.Context) error) http.Handler {
+	return metadataHandlerWithToken(account, serviceAccount, project, materialize, gcpPrintAccessToken)
+}
+
+type tokenFunc func(context.Context, string, string) (string, error)
+
+func metadataHandlerWithToken(account, serviceAccount, project string, materialize func(context.Context) error, accessToken tokenFunc) http.Handler {
 	mux := http.NewServeMux()
 	principal := cmp.Or(serviceAccount, account)
 
@@ -54,64 +61,9 @@ func metadataHandler(account, serviceAccount, project string, materialize func(c
 	mux.HandleFunc("/computeMetadata/", serveMetadataDir("/computeMetadata/", "v1/\n"))
 	mux.HandleFunc("/computeMetadata/v1/", serveMetadataDir("/computeMetadata/v1/", "instance/\nproject/\n"))
 
-	for _, seg := range saSegments(principal) {
-		infoPath := metadataSABase + seg + "/"
-		mux.HandleFunc(infoPath, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != infoPath {
-				http.NotFound(w, r)
-				return
-			}
-			if !checkFlavor(w, r) {
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(serviceAccountInfo{ //nolint:errcheck
-				Aliases: []string{metadataSADefault},
-				Email:   principal,
-				Scopes:  []string{metadataCloudPlatform},
-			})
-		})
-		mux.HandleFunc(metadataSABase+seg+metadataTokenSuffix, func(w http.ResponseWriter, r *http.Request) {
-			if !checkFlavor(w, r) {
-				return
-			}
-			token, err := gcpPrintAccessToken(r.Context(), account, serviceAccount)
-			if err != nil {
-				http.Error(w, "token fetch failed", http.StatusInternalServerError)
-				return
-			}
-			if materialize != nil {
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-					defer cancel()
-					if err := materialize(ctx); err != nil {
-						slog.Warn("gcloudcli: async materialize after metadata token fetch failed", "err", err)
-					}
-				}()
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(tokenResponse{ //nolint:errcheck
-				AccessToken: token,
-				ExpiresIn:   1800,
-				TokenType:   "Bearer",
-			})
-		})
-		mux.HandleFunc(metadataSABase+seg+metadataEmailSuffix, func(w http.ResponseWriter, r *http.Request) {
-			if !checkFlavor(w, r) {
-				return
-			}
-			w.Header().Set("Content-Type", "text/plain")
-			w.Write([]byte(principal)) //nolint:errcheck
-		})
-		mux.HandleFunc(metadataSABase+seg+metadataScopesSuffix, func(w http.ResponseWriter, r *http.Request) {
-			if !checkFlavor(w, r) {
-				return
-			}
-			w.Header().Set("Content-Type", "text/plain")
-			w.Write([]byte(metadataCloudPlatform)) //nolint:errcheck
-		})
+	for _, segment := range saSegments(principal) {
+		registerServiceAccount(mux, segment, principal, account, serviceAccount, materialize, accessToken)
 	}
-
 	mux.HandleFunc(metadataProjectPath, func(w http.ResponseWriter, r *http.Request) {
 		if !checkFlavor(w, r) {
 			return
@@ -120,6 +72,69 @@ func metadataHandler(account, serviceAccount, project string, materialize func(c
 		w.Write([]byte(project)) //nolint:errcheck
 	})
 	return mux
+}
+
+func registerServiceAccount(mux *http.ServeMux, segment, principal, account, serviceAccount string, materialize func(context.Context) error, accessToken tokenFunc) {
+	infoPath := metadataSABase + segment + "/"
+	mux.HandleFunc(infoPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != infoPath {
+			http.NotFound(w, r)
+			return
+		}
+		if !checkFlavor(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(serviceAccountInfo{ //nolint:errcheck
+			Aliases: []string{metadataSADefault},
+			Email:   principal,
+			Scopes:  []string{metadataCloudPlatform},
+		})
+	})
+	mux.HandleFunc(metadataSABase+segment+metadataTokenSuffix, func(w http.ResponseWriter, r *http.Request) {
+		if !checkFlavor(w, r) {
+			return
+		}
+		token, err := accessToken(r.Context(), account, serviceAccount)
+		if err != nil {
+			http.Error(w, "token fetch failed", http.StatusInternalServerError)
+			return
+		}
+		materializeAsync(materialize)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(tokenResponse{ //nolint:errcheck
+			AccessToken: token,
+			ExpiresIn:   1800,
+			TokenType:   "Bearer",
+		})
+	})
+	mux.HandleFunc(metadataSABase+segment+metadataEmailSuffix, func(w http.ResponseWriter, r *http.Request) {
+		if !checkFlavor(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte(principal)) //nolint:errcheck
+	})
+	mux.HandleFunc(metadataSABase+segment+metadataScopesSuffix, func(w http.ResponseWriter, r *http.Request) {
+		if !checkFlavor(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte(metadataCloudPlatform)) //nolint:errcheck
+	})
+}
+
+func materializeAsync(materialize func(context.Context) error) {
+	if materialize == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := materialize(ctx); err != nil {
+			slog.Warn("gcloudcli: async materialize after metadata token fetch failed", "err", err)
+		}
+	}()
 }
 
 func saSegments(principal string) []string {
@@ -153,14 +168,30 @@ func checkFlavor(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func gcpPrintAccessToken(ctx context.Context, account, serviceAccount string) (string, error) {
+	return gcpPrintAccessTokenWithRunner(ctx, process.New(), account, serviceAccount)
+}
+
+func gcpPrintAccessTokenWithRunner(ctx context.Context, runner port.ProcessRunner, account, serviceAccount string) (string, error) {
 	args := buildPrintAccessTokenArgs(account, serviceAccount)
-	c := exec.CommandContext(ctx, "gcloud", args...)
-	childproc.NoWindow(c)
-	out, err := c.Output()
+	result, err := runner.Run(ctx, port.Command{Path: "gcloud", Args: args})
 	if err != nil {
-		return "", err
+		return "", classifyGcloudFailure("gcloud print-access-token", result, err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	token := strings.TrimSpace(string(result.Stdout))
+	if token == "" {
+		return "", failure.New(failure.KindEmpty, "gcloud print-access-token", nil).WithReason("gcloud_token_empty")
+	}
+	return token, nil
+}
+
+func classifyGcloudFailure(op string, result port.Result, err error) error {
+	message := strings.ToLower(string(result.Stderr))
+	for _, marker := range []string{"reauthentication", "not logged in", "login", "expired", "credentials"} {
+		if strings.Contains(message, marker) {
+			return failure.New(failure.KindAuth, op, err).WithReason("gcloud_login_required")
+		}
+	}
+	return failure.New(failure.KindProvider, op, err)
 }
 
 // buildPrintAccessTokenArgs returns gcloud args for printing an access token.

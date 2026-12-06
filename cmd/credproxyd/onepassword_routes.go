@@ -2,9 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 
+	"github.com/takezoh/credproxy/core/delivery"
 	"github.com/takezoh/credproxy/credproxy"
 	"github.com/takezoh/credproxy/providers/onepassword"
 )
@@ -39,7 +38,7 @@ func (r *onePasswordRoute) inject(ctx context.Context, refresh bool) (*credproxy
 		if err != nil {
 			return nil, err
 		}
-		return &credproxy.Injection{Headers: map[string]string{r.header: r.prefix + value}}, nil
+		return &credproxy.Injection{Headers: delivery.HeaderInjection(r.header, r.prefix, value)}, nil
 	}
 	values := make(map[string]string, len(r.env))
 	for key, name := range r.env {
@@ -49,11 +48,9 @@ func (r *onePasswordRoute) inject(ctx context.Context, refresh bool) (*credproxy
 		}
 		values[key] = value
 	}
-	body, err := json.Marshal(struct {
-		Env map[string]string `json:"env"`
-	}{values})
+	body, err := delivery.EnvBody(values)
 	if err != nil {
-		return nil, fmt.Errorf("encode env route: %w", err)
+		return nil, err
 	}
 	return &credproxy.Injection{BodyReplace: body}, nil
 }

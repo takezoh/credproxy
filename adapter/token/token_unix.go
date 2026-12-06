@@ -1,6 +1,6 @@
 //go:build !windows
 
-package onepassword
+package token
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 	"syscall"
 )
 
-func readProtectedToken(path string) (string, error) {
+func readProtected(path string) (string, error) {
 	for _, dir := range []string{filepath.Dir(filepath.Dir(path)), filepath.Dir(path)} {
 		info, err := os.Lstat(dir)
 		if err != nil {

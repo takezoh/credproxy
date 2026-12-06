@@ -1,86 +1,36 @@
 package credproxy
 
 import (
-	"context"
 	"log/slog"
+	"net/http"
 	"os"
 	"time"
+
+	"github.com/takezoh/credproxy/core/model"
+	"github.com/takezoh/credproxy/port"
 )
 
 // Provider supplies credentials for one route.
 // It must be safe for concurrent use.
-type Provider interface {
-	// Get returns credentials for the current request.
-	// Implementations are responsible for their own caching and refresh logic.
-	Get(ctx context.Context, req Request) (*Injection, error)
-
-	// Refresh forces a credential refresh, bypassing any cache.
-	// Called automatically when the upstream returns a status in RefreshOnStatus.
-	Refresh(ctx context.Context, req Request) (*Injection, error)
-}
+type Provider = model.Provider
 
 // Request describes the inbound HTTP request being proxied.
-type Request struct {
-	Method string
-	Path   string
-	Host   string
-	// Metadata carries caller-supplied key/value pairs forwarded to Providers.
-	// The library never interprets these values (provider-agnostic).
-	Metadata map[string]string
-}
+type Request = model.Request
 
 // Injection describes what the proxy should inject before forwarding.
-type Injection struct {
-	// Headers are set on the upstream request, replacing any existing value.
-	Headers map[string]string
-	// AppendHeaders are merged into existing comma-separated header values
-	// (e.g. "anthropic-beta") rather than replacing them. Tokens already
-	// present in the inbound header are not duplicated. Use this when the
-	// client already sends meaningful values for the same header and the
-	// injected value must be added alongside them.
-	AppendHeaders map[string]string
-	// Query params are merged into the upstream URL.
-	Query map[string]string
-	// BodyReplace, when non-nil, is returned directly to the client without upstream forwarding.
-	BodyReplace []byte
-	// ExpiresAt, when non-zero, is informational (Providers manage their own TTL internally).
-	ExpiresAt time.Time
-}
+type Injection = model.Injection
 
 // Store is a simple key/value byte store used by Providers.
-// Implementations must be safe for concurrent use.
-type Store interface {
-	Load(ctx context.Context, key string) ([]byte, error)
-	Save(ctx context.Context, key string, data []byte) error
-}
+type Store = model.Store
 
 // Route maps a path prefix to a provider and upstream.
-type Route struct {
-	// Path is the URL prefix to match, e.g. "/anthropic".
-	Path string
-	// Upstream is the target URL, e.g. "https://api.anthropic.com".
-	// Empty for body_replace-only routes (e.g. AWS credential endpoints).
-	Upstream string
-	// Provider supplies credentials for this route.
-	Provider Provider
-	// RefreshOnStatus lists HTTP status codes that trigger a credential refresh + retry.
-	RefreshOnStatus []int
-	// StripInboundAuth removes the inbound Authorization header before injection.
-	StripInboundAuth bool
-	// AllowedClientIDs, when non-empty, restricts this route to the listed
-	// authenticated token IDs (TokenAuth.ID). Requests from other clients get
-	// 403. Empty means every authenticated client may use the route.
-	// Authorization, not attribution: token IDs alone only identify callers.
-	AllowedClientIDs []string
-}
+type Route = model.Route
 
 // TokenAuth pairs a bearer token with a caller-assigned identifier.
-// The identifier is forwarded to providers via Request.Metadata["token_id"],
-// enabling per-token access control without exposing the raw token value.
-type TokenAuth struct {
-	Token string // bearer token value
-	ID    string // identifier passed to providers via Request.Metadata["token_id"]
-}
+type TokenAuth = model.TokenAuth
+
+// PeriodicJob is a background task that runs on a fixed interval.
+type PeriodicJob = model.PeriodicJob
 
 // ServerConfig configures the proxy server.
 type ServerConfig struct {
@@ -105,8 +55,6 @@ type ServerConfig struct {
 	// as the same UID as the server. It applies to Unix-socket connections;
 	// New() returns an error if a TCP listener is configured (peer UID cannot be
 	// enforced over TCP) or if the platform cannot read peer credentials.
-	// This is defense-in-depth over the socket's 0600 mode, plus peer PID for
-	// audit attribution — not the primary authorization control.
 	RequireSamePeerUID bool
 	// RequirePeerSID restricts Windows named-pipe clients to this SID. Empty
 	// selects the server process SID. It is unsupported on other transports.
@@ -118,4 +66,10 @@ type ServerConfig struct {
 	ShutdownTimeout time.Duration
 	// Logger, if nil, uses the default slog logger.
 	Logger *slog.Logger
+	// Listeners opens the host transports. Nil uses the system adapter.
+	Listeners port.Listeners
+	// Transport carries upstream requests. Nil uses the host HTTP transport.
+	Transport http.RoundTripper
+	// Clock supplies time. Nil uses the system clock.
+	Clock port.Clock
 }

@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os/exec"
 	"time"
 
+	"github.com/takezoh/credproxy/adapter/clock"
+	"github.com/takezoh/credproxy/adapter/process"
+	"github.com/takezoh/credproxy/core/failure"
 	"github.com/takezoh/credproxy/credproxy"
-	"github.com/takezoh/credproxy/internal/childproc"
+	"github.com/takezoh/credproxy/port"
 )
 
 const defaultSafety = 30 * time.Second
@@ -52,6 +55,17 @@ type hookResponse struct {
 	BodyReplace   json.RawMessage   `json:"body_replace,omitempty"`
 }
 
+// Ports are the host facilities this provider consumes.
+type Ports struct {
+	Runner port.ProcessRunner
+	Clock  port.Clock
+}
+
+// DefaultPorts returns the system-backed ports.
+func DefaultPorts() Ports {
+	return Ports{Runner: process.New(), Clock: clock.System{}}
+}
+
 // Provider implements credproxy.Provider by executing hook scripts.
 // It is safe for concurrent use.
 type Provider struct {
@@ -61,23 +75,38 @@ type Provider struct {
 	timeout    time.Duration
 	safety     time.Duration
 	cache      ttlCache
+	runner     port.ProcessRunner
+	clock      port.Clock
 }
 
 // New creates a ScriptProvider for routeName.
 // getCmd is executed on Get(), refreshCmd on Refresh().
 // timeout is applied per subprocess execution.
 func New(routeName string, getCmd, refreshCmd []string, timeout time.Duration) *Provider {
+	return NewWithPorts(routeName, getCmd, refreshCmd, timeout, DefaultPorts())
+}
+
+// NewWithPorts creates a Provider with explicit host ports.
+func NewWithPorts(routeName string, getCmd, refreshCmd []string, timeout time.Duration, ports Ports) *Provider {
+	if ports.Runner == nil {
+		ports.Runner = process.New()
+	}
+	if ports.Clock == nil {
+		ports.Clock = clock.System{}
+	}
 	return &Provider{
 		routeName:  routeName,
 		getCmd:     getCmd,
 		refreshCmd: refreshCmd,
 		timeout:    timeout,
 		safety:     defaultSafety,
+		runner:     ports.Runner,
+		clock:      ports.Clock,
 	}
 }
 
 func (p *Provider) Get(ctx context.Context, req credproxy.Request) (*credproxy.Injection, error) {
-	if inj, ok := p.cache.get(time.Now()); ok {
+	if inj, ok := p.cache.get(p.clock.Now()); ok {
 		return inj, nil
 	}
 	return p.cache.do(p.routeName+":get", func() (*credproxy.Injection, time.Time, error) {
@@ -109,25 +138,27 @@ func (p *Provider) run(ctx context.Context, action string, req credproxy.Request
 		return nil, time.Time{}, fmt.Errorf("script: %w", err)
 	}
 
-	var stdout, stderr bytes.Buffer
-	c := exec.CommandContext(tCtx, cmd[0], cmd[1:]...)
-	childproc.NoWindow(c)
-	c.Stdin = bytes.NewReader(stdin)
-	c.Stdout = &stdout
-	c.Stderr = &stderr
-
-	if err := c.Run(); err != nil {
-		detail := fmt.Errorf("script %v: %w (stderr: %s)", cmd, err, truncateForLog(stderr.Bytes()))
-		if reason, ok := parseReason(stderr.Bytes()); ok {
-			return nil, time.Time{}, &credproxy.ReasonError{Reason: reason, Err: detail}
-		}
-		return nil, time.Time{}, detail
-	}
-
-	inj, cacheUntil, err := parseHookResponse(stdout.Bytes(), time.Now(), p.safety)
+	result, err := p.runner.Run(tCtx, port.Command{Path: cmd[0], Args: cmd[1:], Stdin: stdin})
 	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("script %v: %w", cmd, err)
+		return nil, time.Time{}, p.processFailure(cmd, result, err)
 	}
-
+	if len(bytes.TrimSpace(result.Stdout)) == 0 {
+		return nil, time.Time{}, failure.New(failure.KindEmpty, "script "+cmd[0], nil).WithReason("hook_empty_response")
+	}
+	inj, cacheUntil, err := parseHookResponse(result.Stdout, p.clock.Now(), p.safety)
+	if err != nil {
+		return nil, time.Time{}, failure.New(failure.KindMalformed, "script "+cmd[0], err).WithReason("hook_malformed_response")
+	}
 	return inj, cacheUntil, nil
+}
+
+func (p *Provider) processFailure(cmd []string, result port.Result, err error) error {
+	detail := fmt.Errorf("script %v: %w (stderr: %s)", cmd, err, truncateForLog(result.Stderr))
+	if reason, ok := parseReason(result.Stderr); ok {
+		return &credproxy.ReasonError{Reason: reason, Err: detail}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return failure.New(failure.KindTimeout, "script "+cmd[0], detail).WithReason("hook_timeout")
+	}
+	return failure.New(failure.KindProvider, "script "+cmd[0], detail)
 }

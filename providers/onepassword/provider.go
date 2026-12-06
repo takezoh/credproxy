@@ -11,6 +11,10 @@ import (
 	"time"
 
 	sdk "github.com/1password/onepassword-sdk-go"
+
+	"github.com/takezoh/credproxy/adapter/token"
+	"github.com/takezoh/credproxy/core/cache"
+	"github.com/takezoh/credproxy/port"
 )
 
 // Credential identifies a 1Password reference and its retention policy.
@@ -304,8 +308,7 @@ func (o *owner) handle(p *Provider, req request) {
 // replyFailure serves the expired value when the route allows it, and reports
 // the failure otherwise. The previous value is never discarded.
 func (o *owner) replyFailure(p *Provider, req request, err error) {
-	stale := p.staleWindow()
-	if o.state.valid && stale > 0 && p.clock().Before(o.state.expires.Add(stale)) {
+	if o.state.valid && cache.StaleUsable(p.clock(), o.state.expires, p.staleWindow()) {
 		slog.Warn("serving stale credential", "credential", o.name, "error", err)
 		req.reply <- result{value: o.state.value}
 		return
@@ -314,7 +317,7 @@ func (o *owner) replyFailure(p *Provider, req request, err error) {
 }
 
 func (o *owner) fresh(p *Provider) bool {
-	return o.state.valid && (o.spec.Preload || p.clock().Before(o.state.expires))
+	return o.state.valid && (o.spec.Preload || cache.Usable(p.clock(), o.state.expires))
 }
 
 // resolve asks the provider and validates the value. It does not touch the
@@ -358,7 +361,14 @@ func (o *owner) call(ctx context.Context, req request) (result, error) {
 
 // NewSDK opens the service account credential file once at daemon startup.
 func NewSDK(ctx context.Context, tokenPath string) (Resolver, error) {
-	token, err := readProtectedToken(tokenPath)
+	return NewSDKWithTokenSource(ctx, token.NewProtected(tokenPath))
+}
+
+// NewSDKWithTokenSource initializes the SDK from a token source. Tests and
+// other adapters can supply a fake source without touching the host's
+// protected-file policy.
+func NewSDKWithTokenSource(ctx context.Context, source port.TokenSource) (Resolver, error) {
+	token, err := source.Read(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read protected 1Password token: %w", err)
 	}

@@ -7,10 +7,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/takezoh/credproxy/adapter/clock"
+	"github.com/takezoh/credproxy/adapter/listener"
+	"github.com/takezoh/credproxy/adapter/upstream"
+	"github.com/takezoh/credproxy/core/route"
+	"github.com/takezoh/credproxy/port"
 )
 
 const defaultShutdownTimeout = 15 * time.Second
@@ -24,20 +29,6 @@ var reservedPaths = map[string]bool{
 	"/_routes": true,
 }
 
-// tokenEntry stores a single bearer token and its caller-assigned identifier.
-type tokenEntry struct {
-	token []byte
-	id    string
-}
-
-// PeriodicJob is a background task that runs on a fixed interval while the server is running.
-// RegisterPeriodic must be called before Run; jobs start when Run is called.
-type PeriodicJob struct {
-	Name  string
-	Every time.Duration
-	Run   func(ctx context.Context) error
-}
-
 // Server is the credential proxy HTTP server.
 type Server struct {
 	cfg          ServerConfig
@@ -45,7 +36,12 @@ type Server struct {
 	tokensMu     sync.RWMutex
 	tokens       []tokenEntry
 	mux          *http.ServeMux
+	routes       *route.Table
+	handlers     map[string]http.Handler
 	listeners    []net.Listener
+	opener       port.Listeners
+	transport    http.RoundTripper
+	clock        port.Clock
 	tcpAddr      string
 	periodicJobs []PeriodicJob
 }
@@ -57,32 +53,31 @@ func New(cfg ServerConfig) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-
 	entries := make([]tokenEntry, len(cfg.AuthTokens))
-	for i, t := range cfg.AuthTokens {
-		entries[i] = tokenEntry{token: []byte(t.Token), id: t.ID}
+	for i, token := range cfg.AuthTokens {
+		entries[i] = tokenEntry{Value: []byte(token.Token), ID: token.ID}
 	}
-
 	if err := validatePeerListenerPolicy(cfg); err != nil {
 		return nil, err
 	}
-
-	// A per-route client restriction is meaningless without bearer identities:
-	// with AllowUnauthenticated every request has an empty client id and the
-	// restriction would deny everything while looking like a working control.
-	for _, r := range cfg.Routes {
-		if len(r.AllowedClientIDs) > 0 && cfg.AllowUnauthenticated {
-			return nil, fmt.Errorf("credproxy: route %s: AllowedClientIDs requires bearer authentication (AllowUnauthenticated is set)", r.Path)
-		}
+	if err := validateClientRestrictions(cfg); err != nil {
+		return nil, err
 	}
-
+	table, err := buildRouteTable(cfg.Routes)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
-		cfg:    cfg,
-		log:    log,
-		tokens: entries,
-		mux:    http.NewServeMux(),
+		cfg:       cfg,
+		log:       log,
+		tokens:    entries,
+		mux:       http.NewServeMux(),
+		routes:    table,
+		handlers:  map[string]http.Handler{},
+		opener:    listenersOrDefault(cfg.Listeners),
+		transport: transportOrDefault(cfg.Transport),
+		clock:     clockOrDefault(cfg.Clock),
 	}
-
 	if err := s.registerRoutes(); err != nil {
 		return nil, err
 	}
@@ -93,6 +88,55 @@ func New(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("credproxy: no listeners configured")
 	}
 	return s, nil
+}
+
+func listenersOrDefault(provided port.Listeners) port.Listeners {
+	if provided != nil {
+		return provided
+	}
+	return listener.New()
+}
+
+func transportOrDefault(provided http.RoundTripper) http.RoundTripper {
+	if provided != nil {
+		return provided
+	}
+	return upstream.New()
+}
+
+func clockOrDefault(provided port.Clock) port.Clock {
+	if provided != nil {
+		return provided
+	}
+	return clock.System{}
+}
+
+func validateClientRestrictions(cfg ServerConfig) error {
+	for _, r := range cfg.Routes {
+		if len(r.AllowedClientIDs) > 0 && cfg.AllowUnauthenticated {
+			return fmt.Errorf("credproxy: route %s: AllowedClientIDs requires bearer authentication (AllowUnauthenticated is set)", r.Path)
+		}
+	}
+	return nil
+}
+
+func buildRouteTable(routes []Route) (*route.Table, error) {
+	definitions := make([]route.Definition, 0, len(routes))
+	for _, r := range routes {
+		if reservedPaths[strings.TrimSuffix(r.Path, "/")] {
+			return nil, fmt.Errorf("credproxy: route %s: path is reserved by the server", r.Path)
+		}
+		definitions = append(definitions, route.Definition{
+			Path:             r.Path,
+			Upstream:         r.Upstream,
+			AllowedClientIDs: r.AllowedClientIDs,
+		})
+	}
+	table, err := route.New(definitions)
+	if err != nil {
+		return nil, fmt.Errorf("credproxy: %w", err)
+	}
+	return table, nil
 }
 
 func validatePeerListenerPolicy(cfg ServerConfig) error {
@@ -117,18 +161,17 @@ func validatePeerListenerPolicy(cfg ServerConfig) error {
 }
 
 // Addr returns the resolved TCP listen address (e.g. "127.0.0.1:PORT").
-// Useful when ListenTCP was "127.0.0.1:0" (ephemeral port).
 func (s *Server) Addr() string { return s.tcpAddr }
 
 // AddAuthToken registers a bearer token with the given id.
 // Idempotent: an existing entry with the same id is replaced.
 // Safe for concurrent use; may be called after New() to register tokens dynamically.
 func (s *Server) AddAuthToken(token, id string) {
-	entry := tokenEntry{token: []byte(token), id: id}
+	entry := tokenEntry{Value: []byte(token), ID: id}
 	s.tokensMu.Lock()
 	defer s.tokensMu.Unlock()
-	for i, e := range s.tokens {
-		if e.id == id {
+	for i, existing := range s.tokens {
+		if existing.ID == id {
 			s.tokens[i] = entry
 			return
 		}
@@ -138,148 +181,154 @@ func (s *Server) AddAuthToken(token, id string) {
 
 func (s *Server) tokenCount() int {
 	s.tokensMu.RLock()
-	n := len(s.tokens)
-	s.tokensMu.RUnlock()
-	return n
+	defer s.tokensMu.RUnlock()
+	return len(s.tokens)
 }
 
 // Handler returns the underlying http.Handler (useful for testing without listeners).
 func (s *Server) Handler() http.Handler { return s.mux }
 
 // RegisterPeriodic adds a job to be run on a fixed interval. Must be called before Run.
-func (s *Server) RegisterPeriodic(j PeriodicJob) {
-	s.periodicJobs = append(s.periodicJobs, j)
+func (s *Server) RegisterPeriodic(job PeriodicJob) {
+	s.periodicJobs = append(s.periodicJobs, job)
 }
 
 // Run starts serving on the already-opened listeners and blocks until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
-	srv := &http.Server{Handler: s.mux, ConnContext: connContext}
-
+	server := &http.Server{Handler: s.mux, ConnContext: connContext}
 	go s.runScheduler(ctx)
-
 	errCh := make(chan error, len(s.listeners))
 	for _, ln := range s.listeners {
-		go func(l net.Listener) {
-			if err := srv.Serve(l); err != nil && err != http.ErrServerClosed {
+		go func(listener net.Listener) {
+			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 				errCh <- err
 			}
 		}(ln)
 	}
-
 	select {
 	case <-ctx.Done():
 		timeout := s.cfg.ShutdownTimeout
 		if timeout <= 0 {
 			timeout = defaultShutdownTimeout
 		}
-		shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		return srv.Shutdown(shutCtx)
+		return server.Shutdown(shutdownCtx)
 	case err := <-errCh:
 		return err
 	}
+}
+
+type scheduledJob struct {
+	job      PeriodicJob
+	nextFire time.Time
 }
 
 func (s *Server) runScheduler(ctx context.Context) {
 	if len(s.periodicJobs) == 0 {
 		return
 	}
-	type entry struct {
-		job      PeriodicJob
-		nextFire time.Time
-	}
-	entries := make([]entry, len(s.periodicJobs))
-	now := time.Now()
-	for i, j := range s.periodicJobs {
-		entries[i] = entry{j, now.Add(j.Every)}
+	entries := make([]scheduledJob, len(s.periodicJobs))
+	now := s.clock.Now()
+	for i, job := range s.periodicJobs {
+		entries[i] = scheduledJob{job, now.Add(job.Every)}
 	}
 	for {
-		next := entries[0].nextFire
-		for _, e := range entries[1:] {
-			if e.nextFire.Before(next) {
-				next = e.nextFire
-			}
-		}
-		delay := time.Until(next)
-		if delay < 0 {
-			delay = 0
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !waitUntil(ctx, s.nextFire(entries)) {
 			return
-		case <-timer.C:
 		}
-		now = time.Now()
+		now = s.clock.Now()
 		for i := range entries {
 			if !entries[i].nextFire.After(now) {
 				if err := entries[i].job.Run(ctx); err != nil && ctx.Err() == nil {
 					s.log.Warn("credproxy: periodic job failed", "job", entries[i].job.Name, "err", err)
 				}
-				entries[i].nextFire = time.Now().Add(entries[i].job.Every)
+				entries[i].nextFire = s.clock.Now().Add(entries[i].job.Every)
 			}
 		}
 	}
 }
 
+func (s *Server) nextFire(entries []scheduledJob) time.Time {
+	next := entries[0].nextFire
+	for _, entry := range entries[1:] {
+		if entry.nextFire.Before(next) {
+			next = entry.nextFire
+		}
+	}
+	return next
+}
+
+func waitUntil(ctx context.Context, deadline time.Time) bool {
+	delay := time.Until(deadline)
+	if delay < 0 {
+		delay = 0
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (s *Server) registerRoutes() error {
-	s.mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})
 	s.mux.Handle("/_routes", s.authMiddleware(http.HandlerFunc(s.handleRouteList)))
 	for _, r := range s.cfg.Routes {
-		if reservedPaths[strings.TrimSuffix(r.Path, "/")] {
-			return fmt.Errorf("credproxy: route %s: path is reserved by the server", r.Path)
-		}
-		h, err := newRouteHandler(r, s.log)
+		h, err := newRouteHandler(r, s.log, s.transport)
 		if err != nil {
 			return fmt.Errorf("credproxy: route %s: %w", r.Path, err)
 		}
-		wrapped := s.authMiddleware(http.StripPrefix(r.Path, h))
-		s.mux.Handle(r.Path, wrapped)
-		if !strings.HasSuffix(r.Path, "/") {
-			// subtreeだけを登録するとServeMuxがexact pathをslash付きへredirectし、
-			// upstreamにも余分なslashが渡る。exact endpointとsubtreeを分けて登録する。
-			s.mux.Handle(r.Path+"/", wrapped)
-		}
+		s.handlers[r.Path] = s.authMiddleware(http.StripPrefix(r.Path, h))
 	}
+	s.mux.Handle("/", http.HandlerFunc(s.dispatch))
 	return nil
 }
 
+// dispatch resolves the request through the pure route table, then hands it to
+// the already-wrapped route handler. ServeMux is only the HTTP adapter; the
+// exact/prefix/priority decision belongs to core/route.
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
+	definition, ok := s.routes.Match(r.URL.Path)
+	if !ok {
+		if target, redirect := s.subtreeRedirect(r.URL.Path); redirect {
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	s.handlers[definition.Path].ServeHTTP(w, r)
+}
+
+func (s *Server) subtreeRedirect(path string) (string, bool) {
+	for _, entry := range s.routes.Entries() {
+		if strings.HasSuffix(entry.Path, "/") && strings.TrimSuffix(entry.Path, "/") == path {
+			return entry.Path, true
+		}
+	}
+	return "", false
+}
+
 // handleRouteList answers the reserved /_routes endpoint with the routes this
-// caller may fetch a credential body from, so a client can consume every route
-// without being told their names out of band — adding a credential becomes a
-// route definition, not a change on both sides.
-//
-// Two filters apply. Routes with an upstream are omitted because discovery must
-// have no side effects: a client that probed one would send a real request to
-// the upstream with a real credential attached. Routes restricted by
-// AllowedClientIDs are omitted for callers not on the list, so the listing never
-// advertises what the caller would only get a 403 from.
-//
-// Route names carry no secret: a client must already know a name to use it.
+// caller may fetch a credential body from. Discovery never triggers an
+// upstream request and never advertises a route the caller could not use.
 func (s *Server) handleRouteList(w http.ResponseWriter, r *http.Request) {
 	clientID, _ := r.Context().Value(tokenIDKey{}).(string)
-	names := make([]string, 0, len(s.cfg.Routes))
-	for _, rt := range s.cfg.Routes {
-		if rt.Upstream != "" {
-			continue
-		}
-		if len(rt.AllowedClientIDs) > 0 && !clientAllowed(rt.AllowedClientIDs, clientID) {
-			continue
-		}
-		names = append(names, strings.TrimPrefix(strings.TrimSuffix(rt.Path, "/"), "/"))
-	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
 		Routes []string `json:"routes"`
-	}{Routes: names})
+	}{Routes: s.routes.NamesFor(clientID)})
 }
 
 func (s *Server) openListeners() error {
 	if addr := s.cfg.ListenTCP; addr != "" {
-		ln, err := net.Listen("tcp", addr)
+		ln, err := s.opener.TCP(addr)
 		if err != nil {
 			return fmt.Errorf("credproxy: listen tcp %s: %w", addr, err)
 		}
@@ -287,48 +336,25 @@ func (s *Server) openListeners() error {
 		s.log.Info("credproxy: listening", "tcp", s.tcpAddr)
 		s.listeners = append(s.listeners, ln)
 	}
-
 	if path := s.cfg.ListenUnix; path != "" {
-		if err := s.openUnixListener(path); err != nil {
-			return err
+		mode := s.cfg.UnixMode
+		if mode == 0 {
+			mode = defaultUnixMode
 		}
+		ln, err := s.opener.Unix(path, mode)
+		if err != nil {
+			return fmt.Errorf("credproxy: %w", err)
+		}
+		s.log.Info("credproxy: listening", "unix", path, "mode", fmt.Sprintf("%04o", mode))
+		s.listeners = append(s.listeners, ln)
 	}
 	if path := s.cfg.ListenPipe; path != "" {
-		ln, err := openPipeListener(path, s.cfg.RequirePeerSID)
+		ln, err := s.opener.Pipe(path, s.cfg.RequirePeerSID)
 		if err != nil {
-			return err
+			return fmt.Errorf("credproxy: %w", err)
 		}
-		s.listeners = append(s.listeners, ln)
 		s.log.Info("credproxy: listening", "pipe", path)
+		s.listeners = append(s.listeners, ln)
 	}
-
-	return nil
-}
-
-func (s *Server) openUnixListener(path string) error {
-	// Guard against accidentally removing a non-socket file.
-	if info, err := os.Stat(path); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return fmt.Errorf("credproxy: listen unix %s: path exists and is not a socket", path)
-		}
-		_ = os.Remove(path)
-	}
-
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return fmt.Errorf("credproxy: listen unix %s: %w", path, err)
-	}
-
-	mode := s.cfg.UnixMode
-	if mode == 0 {
-		mode = defaultUnixMode
-	}
-	if err := os.Chmod(path, mode); err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("credproxy: chmod unix %s: %w", path, err)
-	}
-
-	s.log.Info("credproxy: listening", "unix", path, "mode", fmt.Sprintf("%04o", mode))
-	s.listeners = append(s.listeners, ln)
 	return nil
 }
