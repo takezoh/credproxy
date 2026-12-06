@@ -123,3 +123,62 @@ func TestRefreshWaitsForInFlightGetAndReplacesIt(t *testing.T) {
 		t.Fatalf("cached value=%q calls=%d err=%v", value, r.calls.Load(), err)
 	}
 }
+
+func TestRefreshFailureWithoutStaleReturnsError(t *testing.T) {
+	f := &fakeResolver{values: map[string]string{"op://a": "dummy-secret-a"}, calls: map[string]int{}}
+	p, err := New(f, []Credential{{Name: "a", Ref: "op://a", TTL: time.Minute}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	p.SetClock(func() time.Time { return now })
+	if value, err := p.Get(context.Background(), "a"); err != nil || value != "dummy-secret-a" {
+		t.Fatalf("Get = %q, %v", value, err)
+	}
+	now = now.Add(2 * time.Minute)
+	f.mu.Lock()
+	f.fail = "op://a"
+	f.mu.Unlock()
+	if _, err := p.Get(context.Background(), "a"); err == nil {
+		t.Fatal("expired value must not be served after a failed refresh without max_stale")
+	}
+}
+
+func TestRefreshFailureServesStaleWithinWindow(t *testing.T) {
+	f := &fakeResolver{values: map[string]string{"op://a": "dummy-secret-a"}, calls: map[string]int{}}
+	p, err := New(f, []Credential{{Name: "a", Ref: "op://a", TTL: time.Minute}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetMaxStale(2 * time.Minute)
+	now := time.Now()
+	p.SetClock(func() time.Time { return now })
+	if _, err := p.Get(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(90 * time.Second)
+	f.mu.Lock()
+	f.fail = "op://a"
+	f.mu.Unlock()
+	value, err := p.Get(context.Background(), "a")
+	if err != nil || value != "dummy-secret-a" {
+		t.Fatalf("stale Get = %q, %v", value, err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := p.Get(context.Background(), "a"); err == nil {
+		t.Fatal("stale value served past the max_stale window")
+	}
+}
+
+func TestResolveRejectsEmptyAndShortValues(t *testing.T) {
+	for _, value := range []string{"", "short"} {
+		f := &fakeResolver{values: map[string]string{"op://a": value}, calls: map[string]int{}}
+		p, err := New(f, []Credential{{Name: "a", Ref: "op://a", TTL: time.Minute}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.Get(context.Background(), "a"); err == nil {
+			t.Errorf("value %q: expected an error", value)
+		}
+	}
+}

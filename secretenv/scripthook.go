@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/takezoh/credproxy/internal/childproc"
+	"github.com/takezoh/credproxy/adapter/clock"
+	"github.com/takezoh/credproxy/adapter/process"
+	"github.com/takezoh/credproxy/port"
 )
 
 const defaultHookSafety = 30 * time.Second
@@ -31,10 +32,18 @@ type ScriptHook struct {
 	cmd     []string
 	timeout time.Duration
 	safety  time.Duration
+	runner  port.ProcessRunner
+	clock   port.Clock
 
 	mu    sync.Mutex
 	cache map[string]*hookCacheEntry
 	sf    singleflight.Group
+}
+
+// Ports are the host facilities the hook consumes.
+type Ports struct {
+	Runner port.ProcessRunner
+	Clock  port.Clock
 }
 
 type hookCacheEntry struct {
@@ -54,17 +63,30 @@ type hookResp struct {
 // NewScriptHook creates a ScriptHook that executes cmd[0] with cmd[1:].
 // timeout bounds each subprocess execution; 0 uses no timeout.
 func NewScriptHook(cmd []string, timeout time.Duration) *ScriptHook {
+	return NewScriptHookWithPorts(cmd, timeout, Ports{})
+}
+
+// NewScriptHookWithPorts creates a hook with explicit host ports.
+func NewScriptHookWithPorts(cmd []string, timeout time.Duration, ports Ports) *ScriptHook {
+	if ports.Runner == nil {
+		ports.Runner = process.New()
+	}
+	if ports.Clock == nil {
+		ports.Clock = clock.System{}
+	}
 	return &ScriptHook{
 		cmd:     cmd,
 		timeout: timeout,
 		safety:  defaultHookSafety,
+		runner:  ports.Runner,
+		clock:   ports.Clock,
 		cache:   make(map[string]*hookCacheEntry),
 	}
 }
 
 // Resolve returns the resolved secret for ref, using the cache when valid.
 func (h *ScriptHook) Resolve(ctx context.Context, ref string) (string, error) {
-	if v, ok := h.cacheGet(ref, time.Now()); ok {
+	if v, ok := h.cacheGet(ref, h.clock.Now()); ok {
 		return v, nil
 	}
 	type sfResult struct {
@@ -72,7 +94,7 @@ func (h *ScriptHook) Resolve(ctx context.Context, ref string) (string, error) {
 		expires time.Time
 	}
 	v, err, _ := h.sf.Do(ref, func() (any, error) {
-		if cached, ok := h.cacheGet(ref, time.Now()); ok {
+		if cached, ok := h.cacheGet(ref, h.clock.Now()); ok {
 			return sfResult{value: cached}, nil
 		}
 		val, expires, err := h.run(ctx, ref)
@@ -106,18 +128,11 @@ func (h *ScriptHook) run(ctx context.Context, ref string) (string, time.Time, er
 		return "", time.Time{}, fmt.Errorf("scripthook: encode request: %w", err)
 	}
 
-	var stdout, stderr bytes.Buffer
-	c := exec.CommandContext(runCtx, h.cmd[0], h.cmd[1:]...)
-	childproc.NoWindow(c)
-	c.Stdin = bytes.NewReader(stdin)
-	c.Stdout = &stdout
-	c.Stderr = &stderr
-
-	if err := c.Run(); err != nil {
-		return "", time.Time{}, fmt.Errorf("scripthook %v: %w (stderr: %s)", h.cmd, err, stderr.String())
+	result, err := h.runner.Run(runCtx, port.Command{Path: h.cmd[0], Args: h.cmd[1:], Stdin: stdin})
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("scripthook %v: %w (stderr: %s)", h.cmd, err, string(result.Stderr))
 	}
-
-	return h.parseResp(stdout.Bytes(), ref)
+	return h.parseResp(result.Stdout, ref)
 }
 
 func (h *ScriptHook) parseResp(out []byte, ref string) (string, time.Time, error) {
@@ -132,7 +147,7 @@ func (h *ScriptHook) parseResp(out []byte, ref string) (string, time.Time, error
 	}
 	var expires time.Time
 	if ttl := time.Duration(resp.ExpiresInSec)*time.Second - h.safety; ttl > 0 {
-		expires = time.Now().Add(ttl)
+		expires = h.clock.Now().Add(ttl)
 	}
 	return resp.Value, expires, nil
 }

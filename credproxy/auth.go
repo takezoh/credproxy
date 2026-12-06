@@ -2,56 +2,23 @@ package credproxy
 
 import (
 	"context"
-	"crypto/subtle"
 	"net/http"
-	"strings"
+
+	"github.com/takezoh/credproxy/core/auth"
 )
 
 // tokenIDKey is the context key for the authenticated token's identifier.
 type tokenIDKey struct{}
 
-// extractBearer extracts the bearer token from a slice of Authorization header values.
-// Returns ("", false) if the header is absent, empty, has multiple values, or does not
-// begin with a case-insensitive "Bearer " prefix.
-func extractBearer(values []string) (string, bool) {
-	if len(values) != 1 {
-		return "", false
-	}
-	v := values[0]
-	if len(v) < 7 || !strings.EqualFold(v[:7], "bearer ") {
-		return "", false
-	}
-	token := strings.TrimSpace(v[7:])
-	if token == "" {
-		return "", false
-	}
-	return token, true
-}
+// tokenEntry stores a single bearer token and its caller-assigned identifier.
+type tokenEntry = auth.Token
 
-// clientAllowed reports whether the authenticated client id may use a route
-// restricted to allowed. An empty id (unauthenticated request) always fails —
-// a restriction without an identity to check against must deny, not pass.
-func clientAllowed(allowed []string, id string) bool {
-	if id == "" {
-		return false
-	}
-	for _, a := range allowed {
-		if a == id {
-			return true
-		}
-	}
-	return false
-}
+func extractBearer(values []string) (string, bool) { return auth.ExtractBearer(values) }
 
-// matchTokenEntries returns the id of the first entry whose token matches presented.
-// All comparisons use constant-time byte equality to reduce timing side-channels.
-func matchTokenEntries(entries []tokenEntry, presented []byte) (id string, ok bool) {
-	for _, e := range entries {
-		if subtle.ConstantTimeCompare(e.token, presented) == 1 {
-			return e.id, true
-		}
-	}
-	return "", false
+func clientAllowed(allowed []string, id string) bool { return auth.ClientAllowed(allowed, id) }
+
+func matchTokenEntries(entries []tokenEntry, presented []byte) (string, bool) {
+	return auth.MatchToken(entries, presented)
 }
 
 // matchToken returns the id of the matching token entry, holding the read lock during comparison.

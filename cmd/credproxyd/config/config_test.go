@@ -304,3 +304,41 @@ secret_ref = "op://vault/second/key"
 		})
 	}
 }
+
+func TestLoad_rejectsUnknownKeys(t *testing.T) {
+	for _, body := range []string{
+		"\nlisten_tcp = \"127.0.0.1:9787\"\nunknown_top_level = true\n",
+		"\nlisten_tcp = \"127.0.0.1:9787\"\n[[route]]\npath = \"/x\"\nupstream = \"https://example.com\"\nunknown_route_key = true\n",
+	} {
+		path := writeConfig(t, body)
+		_, err := config.Load(path)
+		if err == nil || !strings.Contains(err.Error(), "unknown") {
+			t.Errorf("body %q: err = %v, want an unknown-key error", body, err)
+		}
+	}
+}
+
+func TestLoad_legacyScriptSchemaStillLoads(t *testing.T) {
+	path := writeConfig(t, `
+listen_tcp = "127.0.0.1:9787"
+auth_tokens_file = "/tmp/tokens"
+[[route]]
+path = "/anthropic"
+upstream = "https://api.anthropic.com"
+credential_command = ["bash", "-c", "hook get"]
+refresh_command = ["bash", "-c", "hook refresh"]
+refresh_on_status = [401]
+strip_inbound_auth = true
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	route := cfg.Routes[0]
+	if len(route.CredentialCommand) != 3 || len(route.RefreshCommand) != 3 || !route.StripInboundAuth {
+		t.Fatalf("legacy route not preserved: %+v", route)
+	}
+	if route.HookTimeoutSec != 10 {
+		t.Errorf("HookTimeoutSec = %d, want default 10", route.HookTimeoutSec)
+	}
+}

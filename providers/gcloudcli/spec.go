@@ -12,8 +12,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/takezoh/credproxy/adapter/clock"
+	"github.com/takezoh/credproxy/adapter/file"
+	"github.com/takezoh/credproxy/adapter/process"
 	"github.com/takezoh/credproxy/container"
 	credproxylib "github.com/takezoh/credproxy/credproxy"
+	"github.com/takezoh/credproxy/port"
 )
 
 const metadataListenAddr = "127.0.0.1:8181"
@@ -41,12 +45,28 @@ type tokenTarget struct {
 	tokenFilePath string
 }
 
+// Ports are the host facilities this provider consumes.
+type Ports struct {
+	Clock  port.Clock
+	Runner port.ProcessRunner
+	Files  port.Files
+}
+
+// DefaultPorts returns the system-backed ports.
+func DefaultPorts() Ports {
+	return Ports{Clock: clock.System{}, Runner: process.New(), Files: file.New()}
+}
+
 // SpecBuilder implements container.Provider for the gcloud CLI.
 type SpecBuilder struct {
 	rootCtx  context.Context
 	cfg      Config
 	gcpFor   func(projectPath string) GCPConfig
 	gcpToken func(ctx context.Context, account, sa string) (string, error)
+
+	clock  port.Clock
+	runner port.ProcessRunner
+	files  port.Files
 
 	mu           sync.Mutex
 	tokenTargets map[string]tokenTarget // keyed by projectPath
@@ -56,11 +76,27 @@ type SpecBuilder struct {
 // gcpFor returns the GCP configuration for a given project path.
 // rootCtx controls the lifetime of per-project metadata server goroutines.
 func NewSpecBuilder(rootCtx context.Context, cfg Config, gcpFor func(string) GCPConfig) *SpecBuilder {
+	return NewSpecBuilderWithPorts(rootCtx, cfg, gcpFor, DefaultPorts())
+}
+
+// NewSpecBuilderWithPorts creates a SpecBuilder with explicit host ports.
+func NewSpecBuilderWithPorts(rootCtx context.Context, cfg Config, gcpFor func(string) GCPConfig, ports Ports) *SpecBuilder {
+	if ports.Clock == nil {
+		ports.Clock = clock.System{}
+	}
+	if ports.Runner == nil {
+		ports.Runner = process.New()
+	}
+	if ports.Files == nil {
+		ports.Files = file.New()
+	}
 	return &SpecBuilder{
 		rootCtx:      rootCtx,
 		cfg:          cfg,
 		gcpFor:       gcpFor,
-		gcpToken:     gcpPrintAccessToken,
+		clock:        ports.Clock,
+		runner:       ports.Runner,
+		files:        ports.Files,
 		tokenTargets: make(map[string]tokenTarget),
 	}
 }
@@ -127,11 +163,32 @@ func (b *SpecBuilder) refreshAllTokens(ctx context.Context) error {
 // direct os.WriteFile(tokenHostPath, ...) call is allowed outside this
 // function per adr-20260715-credproxy-materialize-method.
 func (b *SpecBuilder) writeTokenFile(ctx context.Context, t tokenTarget) error {
-	token, err := b.gcpToken(ctx, t.account, t.sa)
+	token, err := b.accessToken(ctx, t.account, t.sa)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(t.tokenFilePath, []byte(token), 0o600)
+	return b.filesOrDefault().WriteFile(t.tokenFilePath, []byte(token), 0o600)
+}
+
+func (b *SpecBuilder) accessToken(ctx context.Context, account, sa string) (string, error) {
+	if b.gcpToken != nil {
+		return b.gcpToken(ctx, account, sa)
+	}
+	return gcpPrintAccessTokenWithRunner(ctx, b.runnerOrDefault(), account, sa)
+}
+
+func (b *SpecBuilder) runnerOrDefault() port.ProcessRunner {
+	if b.runner != nil {
+		return b.runner
+	}
+	return process.New()
+}
+
+func (b *SpecBuilder) filesOrDefault() port.Files {
+	if b.files != nil {
+		return b.files
+	}
+	return file.New()
 }
 
 // Routes returns nil; gcloudcli uses a per-project unix socket, not a credproxy route.
@@ -145,30 +202,10 @@ func (b *SpecBuilder) metaSockContainerPath() string {
 // Returns zero Spec when gcpFor returns no configuration for projectPath.
 func (b *SpecBuilder) ContainerSpec(_ context.Context, projectPath string) (container.Spec, error) {
 	gcp := b.gcpFor(projectPath)
-	account := gcp.Account
-	sa := gcp.ServiceAccount
-	active := gcp.Active
-
-	if account == "" && active == "" && sa == "" && len(gcp.Projects) == 0 {
-		return container.Spec{}, nil
+	account, sa, active, projects, ok, err := resolveProjects(gcp)
+	if err != nil || !ok {
+		return container.Spec{}, err
 	}
-	if account == "" {
-		return container.Spec{}, fmt.Errorf("gcloudcli: account is required")
-	}
-	if active == "" {
-		return container.Spec{}, fmt.Errorf("gcloudcli: active is required")
-	}
-
-	var projects []string
-	if sa != "" {
-		projects = gcp.Projects
-		if len(projects) == 0 {
-			return container.Spec{}, fmt.Errorf("gcloudcli: projects must be set when service_account is configured")
-		}
-	} else {
-		projects = []string{active}
-	}
-
 	projectRunDir := filepath.Join(b.cfg.RunBase, container.ProjectRunHash(projectPath))
 	if err := os.MkdirAll(projectRunDir, 0o700); err != nil {
 		return container.Spec{}, fmt.Errorf("gcloudcli: mkdir run dir: %w", err)
@@ -200,6 +237,26 @@ func (b *SpecBuilder) ContainerSpec(_ context.Context, projectPath string) (cont
 			ContainerSocketPath: b.metaSockContainerPath(),
 		}},
 	}, nil
+}
+
+func resolveProjects(gcp GCPConfig) (account, sa, active string, projects []string, ok bool, err error) {
+	account, sa, active = gcp.Account, gcp.ServiceAccount, gcp.Active
+	if account == "" && active == "" && sa == "" && len(gcp.Projects) == 0 {
+		return "", "", "", nil, false, nil
+	}
+	if account == "" {
+		return "", "", "", nil, false, fmt.Errorf("gcloudcli: account is required")
+	}
+	if active == "" {
+		return "", "", "", nil, false, fmt.Errorf("gcloudcli: active is required")
+	}
+	if sa != "" {
+		if len(gcp.Projects) == 0 {
+			return "", "", "", nil, false, fmt.Errorf("gcloudcli: projects must be set when service_account is configured")
+		}
+		return account, sa, active, gcp.Projects, true, nil
+	}
+	return account, sa, active, []string{active}, true, nil
 }
 
 // metadataListen opens the transport a project's metadata server serves on.
@@ -251,7 +308,7 @@ func (b *SpecBuilder) ensureMetadataServer(projectPath, account, sa, project, so
 		return b.Materialize(ctx, projectPath)
 	}
 	srv := &http.Server{
-		Handler:      metadataHandler(account, sa, project, materialize),
+		Handler:      metadataHandlerWithToken(account, sa, project, materialize, b.accessToken),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 35 * time.Second,
 	}

@@ -3,7 +3,6 @@ package credproxy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -12,6 +11,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/takezoh/credproxy/core/failure"
 )
 
 // maxBodyBuffer is the maximum request-body size buffered for refresh-retry replay.
@@ -38,7 +39,7 @@ type routeHandler struct {
 	routeLog string
 }
 
-func newRouteHandler(cfg Route, log *slog.Logger) (*routeHandler, error) {
+func newRouteHandler(cfg Route, log *slog.Logger, transport http.RoundTripper) (*routeHandler, error) {
 	h := &routeHandler{
 		cfg:      cfg,
 		log:      log,
@@ -50,6 +51,7 @@ func newRouteHandler(cfg Route, log *slog.Logger) (*routeHandler, error) {
 			return nil, err
 		}
 		h.proxy = &httputil.ReverseProxy{
+			Transport: transport,
 			Rewrite: func(r *httputil.ProxyRequest) {
 				exactPath := r.Out.URL.Path == ""
 				r.SetURL(upstream)
@@ -69,73 +71,81 @@ func newRouteHandler(cfg Route, log *slog.Logger) (*routeHandler, error) {
 }
 
 func (h *routeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Buffer body only when refresh-retry is possible (body replay requires a copy).
-	var body []byte
-	if len(h.cfg.RefreshOnStatus) > 0 {
-		lr := io.LimitReader(r.Body, maxBodyBuffer+1)
-		var err error
-		body, err = io.ReadAll(lr)
-		if err != nil {
-			http.Error(w, "request read error", http.StatusBadRequest)
-			return
-		}
-		// If the body exceeded the limit, forward once without enabling retry.
-		if len(body) > maxBodyBuffer {
-			r.Body = struct {
-				io.Reader
-				io.Closer
-			}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
-			body = nil
-		} else {
-			_ = r.Body.Close()
-		}
+	body, ok := h.bufferForRetry(w, r)
+	if !ok {
+		return
 	}
-
 	clientID, _ := r.Context().Value(tokenIDKey{}).(string)
 	if len(h.cfg.AllowedClientIDs) > 0 && !clientAllowed(h.cfg.AllowedClientIDs, clientID) {
 		h.log.Warn("client not allowed for route", "route", h.routeLog, "client", clientID)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-
-	proxyReq := Request{
-		Method: r.Method,
-		Path:   r.URL.Path,
-		Host:   r.Host,
-	}
-	if clientID != "" {
-		proxyReq.Metadata = map[string]string{"token_id": clientID}
-	}
-	if pc, ok := r.Context().Value(peerCredKey{}).(peerCred); ok && pc.available {
-		if proxyReq.Metadata == nil {
-			proxyReq.Metadata = map[string]string{}
-		}
-		proxyReq.Metadata["peer_uid"] = strconv.FormatUint(uint64(pc.UID), 10)
-		proxyReq.Metadata["peer_pid"] = strconv.FormatInt(int64(pc.PID), 10)
-	}
-
+	proxyReq := requestFor(r, clientID)
 	injection, err := h.cfg.Provider.Get(r.Context(), proxyReq)
 	if err != nil {
 		h.log.Error("provider.Get failed", "route", h.routeLog, "err", err)
 		h.writeCredentialError(w, err, "credential error")
 		return
 	}
+	if !h.deliverOrForward(w, r, body, proxyReq, injection) {
+		return
+	}
+}
 
+// bufferForRetry reads the body only when a refresh-retry may need to replay it.
+func (h *routeHandler) bufferForRetry(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if len(h.cfg.RefreshOnStatus) == 0 {
+		return nil, true
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBuffer+1))
+	if err != nil {
+		http.Error(w, "request read error", http.StatusBadRequest)
+		return nil, false
+	}
+	// If the body exceeded the limit, forward once without enabling retry.
+	if len(body) > maxBodyBuffer {
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
+		return nil, true
+	}
+	_ = r.Body.Close()
+	return body, true
+}
+
+func requestFor(r *http.Request, clientID string) Request {
+	request := Request{Method: r.Method, Path: r.URL.Path, Host: r.Host}
+	if clientID != "" {
+		request.Metadata = map[string]string{"token_id": clientID}
+	}
+	if peer, ok := r.Context().Value(peerCredKey{}).(peerCred); ok && peer.available {
+		if request.Metadata == nil {
+			request.Metadata = map[string]string{}
+		}
+		request.Metadata["peer_uid"] = strconv.FormatUint(uint64(peer.UID), 10)
+		request.Metadata["peer_pid"] = strconv.FormatInt(int64(peer.PID), 10)
+	}
+	return request
+}
+
+// deliverOrForward writes a synthetic body or forwards the planned request.
+// It returns false when the response has already been written.
+func (h *routeHandler) deliverOrForward(w http.ResponseWriter, r *http.Request, body []byte, proxyReq Request, injection *Injection) bool {
 	switch decideAction(h.cfg, injection) {
 	case actReturnBody:
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(injection.BodyReplace)
-		return
+		return false
 	case actNoUpstream:
 		http.Error(w, "no upstream configured for route", http.StatusBadGateway)
-		return
+		return false
 	}
-
-	// Attach retry state so ErrorHandler can access body and proxyReq.
 	state := &retryState{body: body, proxyReq: proxyReq}
 	ctx := context.WithValue(r.Context(), retryStateKey{}, state)
-	req := applyPlan(r.WithContext(ctx), body, planRequest(h.cfg, injection))
-	h.proxy.ServeHTTP(w, req)
+	h.proxy.ServeHTTP(w, applyPlan(r.WithContext(ctx), body, planRequest(h.cfg, injection)))
+	return true
 }
 
 // modifyResponse inspects the upstream status; if it matches RefreshOnStatus the response
@@ -193,25 +203,17 @@ func (h *routeHandler) errorHandler(w http.ResponseWriter, r *http.Request, err 
 // body; every other detail (hook stderr, wrapped errors) stays in server logs so
 // that a misbehaving hook cannot leak secrets through the client-facing response.
 func (h *routeHandler) writeCredentialError(w http.ResponseWriter, err error, fallback string) {
-	var re *ReasonError
-	reason := "resolve_failed"
-	if errors.As(err, &re) && re.Reason != "" {
-		reason = re.Reason
+	reason := failure.Reason(err)
+	if reason == "" {
+		reason = "resolve_failed"
 	}
 	// The client keeps its own record; this line is the server-side half, so the
 	// two can be matched when a provider answers 401 upstream.
 	slog.Warn("credproxy: credential request failed", "route", h.routeLog, "reason", reason)
-	if re == nil {
-		http.Error(w, fallback, http.StatusBadGateway)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusBadGateway)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error":  "credential_unavailable",
-		"route":  h.routeLog,
-		"reason": re.Reason,
-	})
+	response := failure.ClientResponseFor(h.routeLog, fallback, err)
+	w.Header().Set("Content-Type", response.ContentType)
+	w.WriteHeader(response.Status)
+	_, _ = w.Write(response.Body)
 }
 
 // applyPlan returns a clone of r with the requestPlan mutations applied.
@@ -221,18 +223,18 @@ func applyPlan(r *http.Request, body []byte, p requestPlan) *http.Request {
 		req.Body = io.NopCloser(bytes.NewReader(body))
 		req.ContentLength = int64(len(body))
 	}
-	for _, k := range p.deleteHeaders {
+	for _, k := range p.DeleteHeaders {
 		req.Header.Del(k)
 	}
-	for k, v := range p.setHeaders {
+	for k, v := range p.SetHeaders {
 		req.Header.Set(k, v)
 	}
-	for k, v := range p.mergeHeaders {
+	for k, v := range p.MergeHeaders {
 		req.Header.Set(k, mergeCSV(req.Header.Get(k), v))
 	}
-	if len(p.setQuery) > 0 {
+	if len(p.Query) > 0 {
 		q := req.URL.Query()
-		for k, v := range p.setQuery {
+		for k, v := range p.Query {
 			q.Set(k, v)
 		}
 		req.URL.RawQuery = q.Encode()

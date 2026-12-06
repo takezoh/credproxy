@@ -1,6 +1,6 @@
 //go:build windows
 
-package onepassword
+package token
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 	"github.com/takezoh/credproxy/internal/winsecurefile"
 )
 
-func readProtectedToken(path string) (string, error) {
+func readProtected(path string) (string, error) {
 	file, _, err := winsecurefile.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("validate protected 1Password token: %w", err)

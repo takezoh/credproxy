@@ -1,12 +1,13 @@
 //go:build !windows
 
-package credproxy
+package listener
 
 import (
 	"fmt"
 	"net"
 )
 
-func openPipeListener(path, _ string) (net.Listener, error) {
+// Pipe is unsupported outside Windows.
+func (System) Pipe(path, _ string) (net.Listener, error) {
 	return nil, fmt.Errorf("credproxy: named pipes are unsupported on this platform: %s", path)
 }
