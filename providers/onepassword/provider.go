@@ -11,7 +11,6 @@ import (
 	"time"
 
 	sdk "github.com/1password/onepassword-sdk-go"
-	"golang.org/x/sync/singleflight"
 )
 
 // Credential identifies a 1Password reference and its retention policy.
@@ -25,35 +24,74 @@ type Credential struct {
 type Resolver interface {
 	Resolve(context.Context, string) (string, error)
 }
+
+// MinSecretLength is the shortest value a downstream consumer substitutes.
+// A shorter value is skipped by the proxy rather than replaced, so passing one
+// on would turn a credential failure into a silently wrong request.
+const MinSecretLength = 8
+
 type entry struct {
 	value   string
 	expires time.Time
 	valid   bool
 }
 
-// MinSecretLength is the shortest value a downstream consumer substitutes.
-// A shorter value is skipped by the proxy rather than replaced, so passing one
-// on would turn a credential failure into a silently wrong request. Rejecting
-// it here keeps the failure visible to the caller.
-const MinSecretLength = 8
-
-// Provider shares cached references across every route of a daemon instance.
+// Provider gives every credential one owner goroutine. A request for a
+// credential is a message to that owner, so the value, its expiry and the next
+// resolution are touched by exactly one goroutine. One resolution in flight per
+// credential, no lost update, and an all-or-nothing replacement are therefore
+// properties of the loop, not of a lock discipline spread across callers.
 type Provider struct {
 	resolver Resolver
 	specs    map[string]Credential
-	mu       sync.RWMutex
-	cache    map[string]entry
-	group    singleflight.Group
-	locks    map[string]*sync.Mutex
+	owners   map[string]*owner
+
+	mu       sync.RWMutex // guards now and maxStale only
 	now      func() time.Time
 	maxStale time.Duration
+}
+
+type requestKind int
+
+const (
+	kindGet requestKind = iota
+	kindRefresh
+	kindProbe
+	kindCommit
+	kindAbort
+)
+
+type result struct {
+	value string
+	entry entry
+	err   error
+}
+
+type request struct {
+	kind  requestKind
+	ctx   context.Context
+	entry entry // kindCommit
+	reply chan result
+}
+
+type owner struct {
+	name  string
+	spec  Credential
+	reqs  chan request
+	state entry
+	held  *entry // a probed value waiting for commit
 }
 
 func New(resolver Resolver, specs []Credential) (*Provider, error) {
 	if resolver == nil {
 		return nil, fmt.Errorf("1Password resolver is nil")
 	}
-	p := &Provider{resolver: resolver, specs: make(map[string]Credential), cache: make(map[string]entry), locks: make(map[string]*sync.Mutex), now: time.Now}
+	p := &Provider{
+		resolver: resolver,
+		specs:    make(map[string]Credential),
+		owners:   make(map[string]*owner),
+		now:      time.Now,
+	}
 	for _, spec := range specs {
 		if spec.Name == "" || !strings.HasPrefix(spec.Ref, "op://") || (!spec.Preload && spec.TTL <= 0) {
 			return nil, fmt.Errorf("invalid 1Password credential %q", spec.Name)
@@ -62,7 +100,11 @@ func New(resolver Resolver, specs []Credential) (*Provider, error) {
 			return nil, fmt.Errorf("duplicate 1Password credential %q", spec.Name)
 		}
 		p.specs[spec.Name] = spec
-		p.locks[spec.Name] = &sync.Mutex{}
+	}
+	for name, spec := range p.specs {
+		o := &owner{name: name, spec: spec, reqs: make(chan request)}
+		p.owners[name] = o
+		go o.run(p)
 	}
 	return p, nil
 }
@@ -75,105 +117,105 @@ func (p *Provider) SetMaxStale(d time.Duration) {
 	p.mu.Unlock()
 }
 
+// SetClock replaces the clock. Tests use it to advance time; owners read it
+// through clock(), so the replacement is synchronized.
+func (p *Provider) SetClock(now func() time.Time) {
+	p.mu.Lock()
+	p.now = now
+	p.mu.Unlock()
+}
+
+func (p *Provider) clock() time.Time {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.now()
+}
+
+func (p *Provider) staleWindow() time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.maxStale
+}
+
 // Preload resolves all pinned credentials before the listener opens.
 func (p *Provider) Preload(ctx context.Context) error {
-	values := make(map[string]entry)
+	names := make([]string, 0, len(p.specs))
 	for name, spec := range p.specs {
-		if !spec.Preload {
-			continue
+		if spec.Preload {
+			names = append(names, name)
 		}
-		value, err := p.resolver.Resolve(ctx, spec.Ref)
-		if err != nil {
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, err := p.Refresh(ctx, name); err != nil {
 			return fmt.Errorf("preload %s: %w", name, err)
 		}
-		if value == "" {
-			return fmt.Errorf("preload %s: 1Password returned an empty value", name)
-		}
-		if len(value) < MinSecretLength {
-			return fmt.Errorf("preload %s: 1Password returned a value shorter than %d characters", name, MinSecretLength)
-		}
-		values[name] = entry{value: value, valid: true}
 	}
-	p.mu.Lock()
-	for k, v := range values {
-		p.cache[k] = v
-	}
-	p.mu.Unlock()
 	return nil
 }
 
-// Get uses a pinned value or a TTL-bound value, resolving concurrent misses once.
+// Get returns the cached value or asks the credential's owner to resolve it.
 func (p *Provider) Get(ctx context.Context, name string) (string, error) {
-	spec, ok := p.specs[name]
+	o, ok := p.owners[name]
 	if !ok {
 		return "", fmt.Errorf("unknown credential %q", name)
 	}
-	p.mu.RLock()
-	cached := p.cache[name]
-	p.mu.RUnlock()
-	if cached.valid && (spec.Preload || p.now().Before(cached.expires)) {
-		return cached.value, nil
-	}
-	value, err, _ := p.group.Do(name, func() (any, error) {
-		p.locks[name].Lock()
-		defer p.locks[name].Unlock()
-		p.mu.RLock()
-		cached := p.cache[name]
-		p.mu.RUnlock()
-		if cached.valid && (spec.Preload || p.now().Before(cached.expires)) {
-			return cached.value, nil
-		}
-		return p.resolve(ctx, name, spec)
-	})
+	r, err := o.call(ctx, request{kind: kindGet})
 	if err != nil {
-		p.mu.RLock()
-		last, stale := p.cache[name], p.maxStale
-		p.mu.RUnlock()
-		if last.valid && stale > 0 && p.now().Before(last.expires.Add(stale)) {
-			slog.Warn("serving stale credential", "credential", name, "error", err)
-			return last.value, nil
-		}
 		return "", err
 	}
-	return value.(string), nil
+	return r.value, nil
 }
 
 // Refresh replaces only the named credential after successful resolution.
 func (p *Provider) Refresh(ctx context.Context, name string) (string, error) {
-	spec, ok := p.specs[name]
+	o, ok := p.owners[name]
 	if !ok {
 		return "", fmt.Errorf("unknown credential %q", name)
 	}
-	p.locks[name].Lock()
-	defer p.locks[name].Unlock()
-	return p.resolve(ctx, name, spec)
+	r, err := o.call(ctx, request{kind: kindRefresh})
+	if err != nil {
+		return "", err
+	}
+	return r.value, nil
 }
 
-// RefreshMany resolves the selected set before replacing any cached values.
+// RefreshMany resolves the whole selected set before replacing any value.
 // With allPreloaded, names are ignored and every pinned credential is selected.
 func (p *Provider) RefreshMany(ctx context.Context, names []string, allPreloaded bool) error {
 	selected, err := p.selectedNames(names, allPreloaded)
 	if err != nil {
 		return err
 	}
+	prepared := make([]struct {
+		owner *owner
+		entry entry
+	}, 0, len(selected))
 	for _, name := range selected {
-		p.locks[name].Lock()
-	}
-	defer func() {
-		for i := len(selected) - 1; i >= 0; i-- {
-			p.locks[selected[i]].Unlock()
+		o := p.owners[name]
+		r, err := o.call(ctx, request{kind: kindProbe})
+		if err != nil {
+			p.abort(ctx, selected)
+			return fmt.Errorf("refresh %s: %w", name, err)
 		}
-	}()
-	next, err := p.resolveSelected(ctx, selected)
-	if err != nil {
-		return err
+		prepared = append(prepared, struct {
+			owner *owner
+			entry entry
+		}{o, r.entry})
 	}
-	p.mu.Lock()
-	for name, item := range next {
-		p.cache[name] = item
+	for _, item := range prepared {
+		if _, err := item.owner.call(ctx, request{kind: kindCommit, entry: item.entry}); err != nil {
+			return err
+		}
 	}
-	p.mu.Unlock()
 	return nil
+}
+
+// abort releases any probed value so the owner keeps serving the previous one.
+func (p *Provider) abort(ctx context.Context, selected []string) {
+	for _, name := range selected {
+		_, _ = p.owners[name].call(ctx, request{kind: kindAbort})
+	}
 }
 
 func (p *Provider) selectedNames(names []string, allPreloaded bool) ([]string, error) {
@@ -205,48 +247,113 @@ func (p *Provider) selectedNames(names []string, allPreloaded bool) ([]string, e
 	return selected, nil
 }
 
-func (p *Provider) resolveSelected(ctx context.Context, selected []string) (map[string]entry, error) {
-	next := make(map[string]entry, len(selected))
-	for _, name := range selected {
-		spec := p.specs[name]
-		value, err := p.resolver.Resolve(ctx, spec.Ref)
-		if err != nil {
-			return nil, fmt.Errorf("refresh %s: %w", name, err)
-		}
-		if value == "" {
-			return nil, fmt.Errorf("refresh %s: 1Password returned an empty value", name)
-		}
-		if len(value) < MinSecretLength {
-			return nil, fmt.Errorf("refresh %s: 1Password returned a value shorter than %d characters", name, MinSecretLength)
-		}
-		item := entry{value: value, valid: true}
-		if !spec.Preload {
-			item.expires = p.now().Add(spec.TTL)
-		}
-		next[name] = item
+func (o *owner) run(p *Provider) {
+	for req := range o.reqs {
+		o.handle(p, req)
 	}
-	return next, nil
 }
 
-func (p *Provider) resolve(ctx context.Context, name string, spec Credential) (string, error) {
-	value, err := p.resolver.Resolve(ctx, spec.Ref)
+func (o *owner) handle(p *Provider, req request) {
+	if req.ctx != nil && req.ctx.Err() != nil {
+		req.reply <- result{err: req.ctx.Err()}
+		return
+	}
+	switch req.kind {
+	case kindCommit:
+		o.state = req.entry
+		o.held = nil
+		req.reply <- result{}
+	case kindAbort:
+		o.held = nil
+		req.reply <- result{}
+	case kindProbe:
+		e, err := o.resolve(p, req.ctx)
+		if err != nil {
+			req.reply <- result{err: err}
+			return
+		}
+		o.held = &e
+		req.reply <- result{entry: e}
+	case kindRefresh:
+		e, err := o.resolve(p, req.ctx)
+		if err != nil {
+			o.replyFailure(p, req, err)
+			return
+		}
+		o.state = e
+		req.reply <- result{value: e.value}
+	case kindGet:
+		if o.held != nil {
+			req.reply <- result{value: o.held.value}
+			return
+		}
+		if o.fresh(p) {
+			req.reply <- result{value: o.state.value}
+			return
+		}
+		e, err := o.resolve(p, req.ctx)
+		if err != nil {
+			o.replyFailure(p, req, err)
+			return
+		}
+		o.state = e
+		req.reply <- result{value: e.value}
+	}
+}
+
+// replyFailure serves the expired value when the route allows it, and reports
+// the failure otherwise. The previous value is never discarded.
+func (o *owner) replyFailure(p *Provider, req request, err error) {
+	stale := p.staleWindow()
+	if o.state.valid && stale > 0 && p.clock().Before(o.state.expires.Add(stale)) {
+		slog.Warn("serving stale credential", "credential", o.name, "error", err)
+		req.reply <- result{value: o.state.value}
+		return
+	}
+	req.reply <- result{err: err}
+}
+
+func (o *owner) fresh(p *Provider) bool {
+	return o.state.valid && (o.spec.Preload || p.clock().Before(o.state.expires))
+}
+
+// resolve asks the provider and validates the value. It does not touch the
+// owner's state: the caller decides whether the result is committed.
+func (o *owner) resolve(p *Provider, ctx context.Context) (entry, error) {
+	value, err := p.resolver.Resolve(ctx, o.spec.Ref)
 	if err != nil {
-		return "", fmt.Errorf("resolve %s: %w", name, err)
+		return entry{}, fmt.Errorf("resolve %s: %w", o.name, err)
 	}
 	if value == "" {
-		return "", fmt.Errorf("resolve %s: 1Password returned an empty value", name)
+		return entry{}, fmt.Errorf("resolve %s: 1Password returned an empty value", o.name)
 	}
 	if len(value) < MinSecretLength {
-		return "", fmt.Errorf("resolve %s: 1Password returned a value shorter than %d characters", name, MinSecretLength)
+		return entry{}, fmt.Errorf("resolve %s: 1Password returned a value shorter than %d characters", o.name, MinSecretLength)
 	}
 	e := entry{value: value, valid: true}
-	if !spec.Preload {
-		e.expires = p.now().Add(spec.TTL)
+	if !o.spec.Preload {
+		e.expires = p.clock().Add(o.spec.TTL)
 	}
-	p.mu.Lock()
-	p.cache[name] = e
-	p.mu.Unlock()
-	return value, nil
+	return e, nil
+}
+
+// call delivers one request to the owner and waits for its reply. A caller
+// whose context ends before delivery never enters the queue, and a caller that
+// gives up after delivery leaves a buffered reply behind rather than leaking.
+func (o *owner) call(ctx context.Context, req request) (result, error) {
+	req.ctx = ctx
+	req.reply = make(chan result, 1)
+	select {
+	case o.reqs <- req:
+	case <-ctx.Done():
+		return result{}, ctx.Err()
+	}
+	select {
+	case r := <-req.reply:
+		return r, r.err
+	case <-ctx.Done():
+		return result{}, ctx.Err()
+	}
 }
 
 // NewSDK opens the service account credential file once at daemon startup.

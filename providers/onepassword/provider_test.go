@@ -67,7 +67,7 @@ func TestTTLCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	p.now = func() time.Time { return now }
+	p.SetClock(func() time.Time { return now })
 	for i := 0; i < 2; i++ {
 		v, err := p.Get(context.Background(), "a")
 		if err != nil || v != "first-secret" {
