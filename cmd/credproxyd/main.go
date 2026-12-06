@@ -81,26 +81,12 @@ func serve(cfgPath string) error {
 		return err
 	}
 
-	var store *onepassword.Provider
-	if len(cfg.Credentials) > 0 {
-		resolver, err := onepassword.NewSDK(context.Background(), cfg.OnePasswordTokenFile)
-		if err != nil {
-			return err
-		}
-		specs := make([]onepassword.Credential, 0, len(cfg.Credentials))
-		for _, item := range cfg.Credentials {
-			specs = append(specs, onepassword.Credential{Name: item.Name, Ref: item.SecretRef, Preload: item.Preload, TTL: time.Duration(item.TTLSec) * time.Second})
-		}
-		store, err = onepassword.New(resolver, specs)
-		if err != nil {
-			return err
-		}
-		if err = store.Preload(context.Background()); err != nil {
-			return err
-		}
-	}
-	routes := buildRoutes(cfg.Routes, store)
+	stores := newStoreRef()
+	routes := buildRoutes(cfg.Routes, stores)
 
+	// New binds the listeners. The SDK is initialized afterwards, so a restart
+	// never refuses a client's connection: a request that arrives during
+	// initialization waits in storeRef instead of failing.
 	srv, err := credproxy.New(credproxy.ServerConfig{
 		ListenTCP:            cfg.ListenTCP,
 		ListenUnix:           cfg.ListenUnix,
@@ -110,6 +96,12 @@ func serve(cfgPath string) error {
 		AllowUnauthenticated: cfg.ListenTCP == "" && len(tokens) == 0,
 		Routes:               routes,
 	})
+	if err != nil {
+		return err
+	}
+
+	store, err := initializeStore(cfg)
+	stores.publish(store, err)
 	if err != nil {
 		return err
 	}
@@ -148,7 +140,7 @@ func serve(cfgPath string) error {
 	return nil
 }
 
-func buildRoutes(cfgRoutes []config.Route, store *onepassword.Provider) []credproxy.Route {
+func buildRoutes(cfgRoutes []config.Route, stores *storeRef) []credproxy.Route {
 	routes := make([]credproxy.Route, 0, len(cfgRoutes))
 	for _, r := range cfgRoutes {
 		timeout := time.Duration(r.HookTimeoutSec) * time.Second
@@ -159,7 +151,7 @@ func buildRoutes(cfgRoutes []config.Route, store *onepassword.Provider) []credpr
 			timeout,
 		)
 		if r.Delivery != "" {
-			provider = &onePasswordRoute{store: store, credential: r.Credential, delivery: r.Delivery, header: r.Header, prefix: r.Prefix, env: r.Env}
+			provider = &onePasswordRoute{stores: stores, credential: r.Credential, delivery: r.Delivery, header: r.Header, prefix: r.Prefix, env: r.Env}
 		}
 		routes = append(routes, credproxy.Route{
 			Path:             r.Path,
@@ -171,6 +163,31 @@ func buildRoutes(cfgRoutes []config.Route, store *onepassword.Provider) []credpr
 		})
 	}
 	return routes
+}
+
+// initializeStore resolves the credential store after the listeners are bound.
+// A caller publishes the result through storeRef, so a failure reaches the
+// requests that are already waiting as a typed error rather than a panic.
+func initializeStore(cfg *config.Config) (*onepassword.Provider, error) {
+	if len(cfg.Credentials) == 0 {
+		return nil, nil
+	}
+	resolver, err := onepassword.NewSDK(context.Background(), cfg.OnePasswordTokenFile)
+	if err != nil {
+		return nil, err
+	}
+	specs := make([]onepassword.Credential, 0, len(cfg.Credentials))
+	for _, item := range cfg.Credentials {
+		specs = append(specs, onepassword.Credential{Name: item.Name, Ref: item.SecretRef, Preload: item.Preload, TTL: time.Duration(item.TTLSec) * time.Second})
+	}
+	store, err := onepassword.New(resolver, specs)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.Preload(context.Background()); err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 func trimPrefix(path string) string {

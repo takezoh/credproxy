@@ -10,7 +10,7 @@ import (
 )
 
 type onePasswordRoute struct {
-	store      *onepassword.Provider
+	stores     *storeRef
 	credential string
 	delivery   string
 	header     string
@@ -26,9 +26,13 @@ func (r *onePasswordRoute) Refresh(ctx context.Context, _ credproxy.Request) (*c
 }
 
 func (r *onePasswordRoute) inject(ctx context.Context, refresh bool) (*credproxy.Injection, error) {
-	read := r.store.Get
+	store, err := r.stores.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	read := store.Get
 	if refresh {
-		read = r.store.Refresh
+		read = store.Refresh
 	}
 	if r.delivery == "header" {
 		value, err := read(ctx, r.credential)
