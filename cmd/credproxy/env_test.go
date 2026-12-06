@@ -183,7 +183,8 @@ func TestEnvCmd_strictFailsWithoutExportingPartialCredentials(t *testing.T) {
 	if stdout != "" {
 		t.Fatalf("partial credentials escaped: %q", stdout)
 	}
-	stdout, _, err = runEnv(t, filepath.Join(t.TempDir(), "missing.sock"), "--strict", "--route", "good")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stdout, _, err = runEnv(t, filepath.Join(t.TempDir(), "missing.sock"), "--strict", "--route", "good", "--timeout-sec", "1")
 	if err == nil || stdout != "" {
 		t.Fatalf("missing broker returned stdout=%q err=%v", stdout, err)
 	}

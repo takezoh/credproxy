@@ -69,12 +69,22 @@ func runEnvCmd(args []string, stdout, stderr io.Writer) error {
 		}
 		return nil
 	}
-	if err := brokerEndpointReady(endpoint); err != nil {
-		return unavailableBroker(options, endpoint, err, stderr)
-	}
+	start := time.Now()
 	ctx, stop := signal.NotifyContext(context.Background(), commandSignals()...)
 	defer stop()
-	return fetchSelectedRoutes(ctx, options, endpoint, expectedExe, token, stdout, stderr)
+	ctx, cancel := context.WithTimeout(ctx, options.timeout)
+	defer cancel()
+	// The daemon may be restarting. Waiting here turns that into latency
+	// instead of a failed request: losing the in-memory cache is not an outage.
+	if err := waitForBrokerEndpoint(ctx, endpoint); err != nil {
+		recordFailure("daemon_unavailable", time.Since(start))
+		return unavailableBroker(options, endpoint, err, stderr)
+	}
+	if err := fetchSelectedRoutes(ctx, options, endpoint, expectedExe, token, stdout, stderr); err != nil {
+		recordFailure("resolve_failed", time.Since(start))
+		return err
+	}
+	return nil
 }
 
 func parseEnvOptions(args []string, stderr io.Writer) (envOptions, error) {
@@ -113,6 +123,22 @@ func parseEnvOptions(args []string, stderr io.Writer) (envOptions, error) {
 	}, nil
 }
 
+// waitForBrokerEndpoint waits for the broker endpoint to appear, so a client
+// that runs while the daemon restarts is delayed instead of failed. The
+// caller's context bounds the wait.
+func waitForBrokerEndpoint(ctx context.Context, endpoint string) error {
+	err := brokerEndpointReady(endpoint)
+	for err != nil {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(25 * time.Millisecond):
+		}
+		err = brokerEndpointReady(endpoint)
+	}
+	return nil
+}
+
 func brokerTarget(socket, serverExecutable string) (string, string, error) {
 	endpoint := socket
 	if endpoint == "" {
@@ -131,7 +157,7 @@ func brokerTarget(socket, serverExecutable string) (string, string, error) {
 
 func unavailableBroker(options envOptions, endpoint string, err error, stderr io.Writer) error {
 	if options.strict {
-		return fmt.Errorf("broker endpoint %s: %w", endpoint, err)
+		return fmt.Errorf("daemon_unavailable: broker endpoint %s: %w", endpoint, err)
 	}
 	fmt.Fprintf(stderr, "credproxy env: broker endpoint unavailable (%s); no variables exported\n", endpoint)
 	return nil
@@ -166,7 +192,7 @@ func collectRouteEnvStrict(ctx context.Context, endpoint, expectedExe, token str
 	for _, route := range routes {
 		values, err := fetchRouteEnv(ctx, endpoint, expectedExe, route, token, timeout)
 		if err != nil {
-			return nil, fmt.Errorf("route %s: %w", route, err)
+			return nil, fmt.Errorf("resolve_failed: route %s: %w", route, err)
 		}
 		if values == nil {
 			return nil, fmt.Errorf("route %s does not serve env", route)
