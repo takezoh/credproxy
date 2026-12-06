@@ -75,6 +75,9 @@ func TestValidate(t *testing.T) {
 			if c.ResolveTimeoutSec == 0 {
 				c.ResolveTimeoutSec = 5
 			}
+			if c.MaxConcurrentResolutions == 0 {
+				c.MaxConcurrentResolutions = 4
+			}
 			err := validate(c)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("validate() err = %v, wantErr %v", err, tt.wantErr)

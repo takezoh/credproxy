@@ -138,6 +138,10 @@ auth_tokens_file = "~/.config/credproxyd/token"
 resolve_timeout_sec = 5
 max_stale_sec       = 0
 
+# Required. How many provider resolutions may run at once across all routes;
+# a burst of expiries cannot stampede the provider. 1..32.
+max_concurrent_resolutions = 4
+
 [[route]]
 path                = "/anthropic"
 upstream            = "https://api.anthropic.com"

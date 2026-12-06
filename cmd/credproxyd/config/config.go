@@ -13,17 +13,18 @@ const defaultCredentialTTLSec = 60 * 60
 
 // Config is the root configuration for credproxyd.
 type Config struct {
-	ResolveTimeoutSec    int          `toml:"resolve_timeout_sec"`
-	MaxStaleSec          int          `toml:"max_stale_sec"`
-	ListenTCP            string       `toml:"listen_tcp"`
-	ListenUnix           string       `toml:"listen_unix"`
-	ListenPipe           string       `toml:"listen_pipe"`
-	RequirePeerSID       string       `toml:"require_peer_sid"`
-	LogLevel             string       `toml:"log_level"`
-	AuthTokensFile       string       `toml:"auth_tokens_file"`
-	OnePasswordTokenFile string       `toml:"onepassword_token_file"`
-	Credentials          []Credential `toml:"credential"`
-	Routes               []Route      `toml:"route"`
+	ResolveTimeoutSec        int          `toml:"resolve_timeout_sec"`
+	MaxStaleSec              int          `toml:"max_stale_sec"`
+	MaxConcurrentResolutions int          `toml:"max_concurrent_resolutions"`
+	ListenTCP                string       `toml:"listen_tcp"`
+	ListenUnix               string       `toml:"listen_unix"`
+	ListenPipe               string       `toml:"listen_pipe"`
+	RequirePeerSID           string       `toml:"require_peer_sid"`
+	LogLevel                 string       `toml:"log_level"`
+	AuthTokensFile           string       `toml:"auth_tokens_file"`
+	OnePasswordTokenFile     string       `toml:"onepassword_token_file"`
+	Credentials              []Credential `toml:"credential"`
+	Routes                   []Route      `toml:"route"`
 }
 
 type Credential struct {
@@ -65,6 +66,9 @@ func Load(path string) (*Config, error) {
 	}
 	if !md.IsDefined("max_stale_sec") {
 		return nil, fmt.Errorf("config: max_stale_sec is required (0 never serves an expired value)")
+	}
+	if !md.IsDefined("max_concurrent_resolutions") {
+		return nil, fmt.Errorf("config: max_concurrent_resolutions is required (1..%d)", maxConcurrentResolutions)
 	}
 	if cfg.ListenTCP == "" && cfg.ListenUnix == "" && cfg.ListenPipe == "" {
 		defaultPipe, err := defaultListenPipe()

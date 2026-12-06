@@ -13,6 +13,9 @@ const (
 	maxResolveTimeoutSec = 9
 	// maxStaleSec bounds how long an expired value may still be served.
 	maxStaleSec = 24 * 60 * 60
+	// maxConcurrentResolutions bounds how many provider calls run at once across
+	// every credential, so a burst of expiries cannot stampede the provider.
+	maxConcurrentResolutions = 32
 )
 
 // validate checks the expanded Config for required fields.
@@ -22,6 +25,9 @@ func validate(c Config) error {
 	}
 	if c.MaxStaleSec < 0 || c.MaxStaleSec > maxStaleSec {
 		return fmt.Errorf("config: max_stale_sec must be 0..%d seconds", maxStaleSec)
+	}
+	if c.MaxConcurrentResolutions < 1 || c.MaxConcurrentResolutions > maxConcurrentResolutions {
+		return fmt.Errorf("config: max_concurrent_resolutions must be 1..%d", maxConcurrentResolutions)
 	}
 	if c.ListenTCP == "" && c.ListenUnix == "" && c.ListenPipe == "" {
 		return fmt.Errorf("config: at least one of listen_tcp, listen_unix or listen_pipe must be set")

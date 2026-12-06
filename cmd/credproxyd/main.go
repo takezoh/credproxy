@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -215,11 +216,19 @@ func refreshInterval(credentials []config.Credential) time.Duration {
 // leaves the previous value in place; the next request still reads the cache
 // until the TTL ends.
 func refreshAll(ctx context.Context, store *onepassword.Provider, credentials []config.Credential) {
+	// One credential's slow provider must not delay the others' refresh. The
+	// resolver's limiter still bounds how many run at once.
+	var wg sync.WaitGroup
 	for _, item := range credentials {
-		if _, err := store.Refresh(ctx, item.Name); err != nil {
-			slog.Warn("credential refresh failed", "credential", item.Name, "error", err)
-		}
+		wg.Add(1)
+		go func(item config.Credential) {
+			defer wg.Done()
+			if _, err := store.Refresh(ctx, item.Name); err != nil {
+				slog.Warn("credential refresh failed", "credential", item.Name, "error", err)
+			}
+		}(item)
 	}
+	wg.Wait()
 }
 
 // openStore is the store initializer. It is a variable so a test can hold it
@@ -244,7 +253,8 @@ func initializeStore(cfg *config.Config) (*onepassword.Provider, error) {
 	for _, item := range cfg.Credentials {
 		specs = append(specs, onepassword.Credential{Name: item.Name, Ref: item.SecretRef, Preload: item.Preload, TTL: time.Duration(item.TTLSec) * time.Second})
 	}
-	store, err := onepassword.New(bounded, specs)
+	limited := newLimitedResolver(bounded, cfg.MaxConcurrentResolutions)
+	store, err := onepassword.New(limited, specs)
 	if err != nil {
 		return nil, err
 	}
@@ -253,6 +263,31 @@ func initializeStore(cfg *config.Config) (*onepassword.Provider, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+// limitedResolver bounds how many provider resolutions run at once across every
+// credential, so a burst of expiries cannot stampede the provider. Waiting for a
+// slot is bounded by the caller's context and does not eat the resolve budget.
+type limitedResolver struct {
+	next  onepassword.Resolver
+	slots chan struct{}
+}
+
+func newLimitedResolver(next onepassword.Resolver, limit int) onepassword.Resolver {
+	if limit <= 0 {
+		return next
+	}
+	return &limitedResolver{next: next, slots: make(chan struct{}, limit)}
+}
+
+func (r *limitedResolver) Resolve(ctx context.Context, ref string) (string, error) {
+	select {
+	case r.slots <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-r.slots }()
+	return r.next.Resolve(ctx, ref)
 }
 
 // timeoutResolver bounds every provider resolution with the daemon-wide budget.
