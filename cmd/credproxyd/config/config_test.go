@@ -13,12 +13,53 @@ import (
 
 func writeConfig(t *testing.T, content string) string {
 	t.Helper()
+	// resolve_timeout_sec and max_stale_sec are daemon-wide and required; the
+	// fixtures opt out only when a test is about their absence.
+	if !strings.Contains(content, "resolve_timeout_sec") {
+		content = "resolve_timeout_sec = 5\nmax_stale_sec = 0\n" + content
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func writeRaw(t *testing.T, content string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoad_requiresTheDaemonWideBudget(t *testing.T) {
+	for _, missing := range []string{"resolve_timeout_sec", "max_stale_sec"} {
+		body := "listen_tcp = \"127.0.0.1:9787\"\n"
+		if missing == "resolve_timeout_sec" {
+			body += "max_stale_sec = 0\n"
+		} else {
+			body += "resolve_timeout_sec = 5\n"
+		}
+		if _, err := config.Load(writeRaw(t, body)); err == nil || !strings.Contains(err.Error(), missing) {
+			t.Errorf("missing %s: err = %v, want a message naming it", missing, err)
+		}
+	}
+}
+
+func TestLoad_rejectsABudgetOutsideTheChain(t *testing.T) {
+	for _, body := range []string{
+		"resolve_timeout_sec = 0\nmax_stale_sec = 0\n",
+		"resolve_timeout_sec = 10\nmax_stale_sec = 0\n",
+		"resolve_timeout_sec = 5\nmax_stale_sec = -1\n",
+	} {
+		if _, err := config.Load(writeRaw(t, body+"listen_tcp = \"127.0.0.1:9787\"\n")); err == nil {
+			t.Errorf("config %q: want an error", body)
+		}
+	}
 }
 
 func TestLoad_minimal(t *testing.T) {

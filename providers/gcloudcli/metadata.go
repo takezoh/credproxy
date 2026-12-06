@@ -19,12 +19,12 @@ const (
 	metadataScopesPath  = "/computeMetadata/v1/instance/service-accounts/default/scopes"
 	metadataProjectPath = "/computeMetadata/v1/project/project-id"
 
-	metadataSABase      = "/computeMetadata/v1/instance/service-accounts/"
-	metadataSADefault   = "default"
-	metadataTokenSuffix = "/token"
-	metadataEmailSuffix = "/email"
-	metadataScopesSuffix = "/scopes"
-	metadataFlavor      = "Google"
+	metadataSABase        = "/computeMetadata/v1/instance/service-accounts/"
+	metadataSADefault     = "default"
+	metadataTokenSuffix   = "/token"
+	metadataEmailSuffix   = "/email"
+	metadataScopesSuffix  = "/scopes"
+	metadataFlavor        = "Google"
 	metadataCloudPlatform = "https://www.googleapis.com/auth/cloud-platform"
 )
 

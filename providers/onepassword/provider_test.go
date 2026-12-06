@@ -27,7 +27,7 @@ func (f *fakeResolver) Resolve(_ context.Context, ref string) (string, error) {
 	return f.values[ref], nil
 }
 func TestPreloadAndRefreshAtomic(t *testing.T) {
-	f := &fakeResolver{values: map[string]string{"op://a": "old-a", "op://b": "old-b"}, calls: map[string]int{}}
+	f := &fakeResolver{values: map[string]string{"op://a": "old-secret-a", "op://b": "old-secret-b"}, calls: map[string]int{}}
 	p, err := New(f, []Credential{{Name: "a", Ref: "op://a", Preload: true}, {Name: "b", Ref: "op://b", Preload: true}})
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func TestPreloadAndRefreshAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
-	f.values["op://a"] = "new-a"
+	f.values["op://a"] = "new-secret-a"
 	f.fail = "op://b"
 	f.mu.Unlock()
 	if err = p.RefreshMany(context.Background(), nil, true); err == nil || !strings.Contains(err.Error(), "upstream detail") {
@@ -44,7 +44,7 @@ func TestPreloadAndRefreshAtomic(t *testing.T) {
 	}
 	for _, name := range []string{"a", "b"} {
 		v, err := p.Get(context.Background(), name)
-		if err != nil || v != "old-"+name {
+		if err != nil || v != "old-secret-"+name {
 			t.Fatalf("%s = %q, %v", name, v, err)
 		}
 	}
@@ -55,13 +55,13 @@ func TestPreloadAndRefreshAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, err := p.Get(context.Background(), "a")
-	if err != nil || v != "new-a" {
+	if err != nil || v != "new-secret-a" {
 		t.Fatalf("a = %q, %v", v, err)
 	}
 }
 
 func TestTTLCache(t *testing.T) {
-	f := &fakeResolver{values: map[string]string{"op://a": "first"}, calls: map[string]int{}}
+	f := &fakeResolver{values: map[string]string{"op://a": "first-secret"}, calls: map[string]int{}}
 	p, err := New(f, []Credential{{Name: "a", Ref: "op://a", TTL: time.Minute}})
 	if err != nil {
 		t.Fatal(err)
@@ -70,17 +70,17 @@ func TestTTLCache(t *testing.T) {
 	p.now = func() time.Time { return now }
 	for i := 0; i < 2; i++ {
 		v, err := p.Get(context.Background(), "a")
-		if err != nil || v != "first" {
+		if err != nil || v != "first-secret" {
 			t.Fatalf("get = %q, %v", v, err)
 		}
 	}
 	if f.calls["op://a"] != 1 {
 		t.Fatalf("calls = %d", f.calls["op://a"])
 	}
-	f.values["op://a"] = "second"
+	f.values["op://a"] = "second-secret"
 	now = now.Add(time.Minute)
 	v, err := p.Get(context.Background(), "a")
-	if err != nil || v != "second" || f.calls["op://a"] != 2 {
+	if err != nil || v != "second-secret" || f.calls["op://a"] != 2 {
 		t.Fatalf("expired get = %q, %v, calls=%d", v, err, f.calls["op://a"])
 	}
 }
@@ -95,9 +95,9 @@ func (r *orderedResolver) Resolve(context.Context, string) (string, error) {
 	if r.calls.Add(1) == 1 {
 		close(r.started)
 		<-r.release
-		return "old", nil
+		return "old-secret", nil
 	}
-	return "new", nil
+	return "new-secret", nil
 }
 
 func TestRefreshWaitsForInFlightGetAndReplacesIt(t *testing.T) {
@@ -119,7 +119,7 @@ func TestRefreshWaitsForInFlightGetAndReplacesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	value, err := p.Get(context.Background(), "a")
-	if err != nil || value != "new" || r.calls.Load() != 2 {
+	if err != nil || value != "new-secret" || r.calls.Load() != 2 {
 		t.Fatalf("cached value=%q calls=%d err=%v", value, r.calls.Load(), err)
 	}
 }

@@ -13,6 +13,8 @@ const defaultCredentialTTLSec = 60 * 60
 
 // Config is the root configuration for credproxyd.
 type Config struct {
+	ResolveTimeoutSec    int          `toml:"resolve_timeout_sec"`
+	MaxStaleSec          int          `toml:"max_stale_sec"`
 	ListenTCP            string       `toml:"listen_tcp"`
 	ListenUnix           string       `toml:"listen_unix"`
 	ListenPipe           string       `toml:"listen_pipe"`
@@ -52,8 +54,17 @@ type Route struct {
 // Load reads, expands, and validates configuration from path.
 func Load(path string) (*Config, error) {
 	cfg := &Config{LogLevel: "info"}
-	if _, err := toml.DecodeFile(path, cfg); err != nil {
+	md, err := toml.DecodeFile(path, cfg)
+	if err != nil {
 		return nil, fmt.Errorf("config: decode %s: %w", path, err)
+	}
+	// Both are daemon-wide and required: an implicit timeout or stale window is
+	// exactly the kind of behavior this file must not hide.
+	if !md.IsDefined("resolve_timeout_sec") {
+		return nil, fmt.Errorf("config: resolve_timeout_sec is required (seconds, 1..%d)", maxResolveTimeoutSec)
+	}
+	if !md.IsDefined("max_stale_sec") {
+		return nil, fmt.Errorf("config: max_stale_sec is required (0 never serves an expired value)")
 	}
 	if cfg.ListenTCP == "" && cfg.ListenUnix == "" && cfg.ListenPipe == "" {
 		defaultPipe, err := defaultListenPipe()

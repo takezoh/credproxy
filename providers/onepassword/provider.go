@@ -3,6 +3,7 @@ package onepassword
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"sort"
 	"strings"
@@ -45,6 +46,7 @@ type Provider struct {
 	group    singleflight.Group
 	locks    map[string]*sync.Mutex
 	now      func() time.Time
+	maxStale time.Duration
 }
 
 func New(resolver Resolver, specs []Credential) (*Provider, error) {
@@ -63,6 +65,14 @@ func New(resolver Resolver, specs []Credential) (*Provider, error) {
 		p.locks[spec.Name] = &sync.Mutex{}
 	}
 	return p, nil
+}
+
+// SetMaxStale allows an expired value to be served when a refresh fails, for
+// at most d. Zero keeps the strict behavior: a failed refresh is an error.
+func (p *Provider) SetMaxStale(d time.Duration) {
+	p.mu.Lock()
+	p.maxStale = d
+	p.mu.Unlock()
 }
 
 // Preload resolves all pinned credentials before the listener opens.
@@ -116,6 +126,13 @@ func (p *Provider) Get(ctx context.Context, name string) (string, error) {
 		return p.resolve(ctx, name, spec)
 	})
 	if err != nil {
+		p.mu.RLock()
+		last, stale := p.cache[name], p.maxStale
+		p.mu.RUnlock()
+		if last.valid && stale > 0 && p.now().Before(last.expires.Add(stale)) {
+			slog.Warn("serving stale credential", "credential", name, "error", err)
+			return last.value, nil
+		}
 		return "", err
 	}
 	return value.(string), nil

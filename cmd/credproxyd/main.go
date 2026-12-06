@@ -228,18 +228,34 @@ func initializeStore(cfg *config.Config) (*onepassword.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A single resolution is bounded here, not by each caller, so every route
+	// obeys the same daemon-wide budget.
+	bounded := timeoutResolver{next: resolver, timeout: time.Duration(cfg.ResolveTimeoutSec) * time.Second}
 	specs := make([]onepassword.Credential, 0, len(cfg.Credentials))
 	for _, item := range cfg.Credentials {
 		specs = append(specs, onepassword.Credential{Name: item.Name, Ref: item.SecretRef, Preload: item.Preload, TTL: time.Duration(item.TTLSec) * time.Second})
 	}
-	store, err := onepassword.New(resolver, specs)
+	store, err := onepassword.New(bounded, specs)
 	if err != nil {
 		return nil, err
 	}
+	store.SetMaxStale(time.Duration(cfg.MaxStaleSec) * time.Second)
 	if err := store.Preload(context.Background()); err != nil {
 		return nil, err
 	}
 	return store, nil
+}
+
+// timeoutResolver bounds every provider resolution with the daemon-wide budget.
+type timeoutResolver struct {
+	next    onepassword.Resolver
+	timeout time.Duration
+}
+
+func (r timeoutResolver) Resolve(ctx context.Context, ref string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	return r.next.Resolve(ctx, ref)
 }
 
 func trimPrefix(path string) string {

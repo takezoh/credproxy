@@ -6,8 +6,23 @@ import (
 	"strings"
 )
 
+const (
+	// maxResolveTimeoutSec keeps one resolution inside the caller's wait. A
+	// sandbox command source is cut at 30s and the client waits 10s by default,
+	// so the daemon must finish well inside the shorter of the two.
+	maxResolveTimeoutSec = 9
+	// maxStaleSec bounds how long an expired value may still be served.
+	maxStaleSec = 24 * 60 * 60
+)
+
 // validate checks the expanded Config for required fields.
 func validate(c Config) error {
+	if c.ResolveTimeoutSec < 1 || c.ResolveTimeoutSec > maxResolveTimeoutSec {
+		return fmt.Errorf("config: resolve_timeout_sec must be 1..%d seconds (the caller stops waiting sooner)", maxResolveTimeoutSec)
+	}
+	if c.MaxStaleSec < 0 || c.MaxStaleSec > maxStaleSec {
+		return fmt.Errorf("config: max_stale_sec must be 0..%d seconds", maxStaleSec)
+	}
 	if c.ListenTCP == "" && c.ListenUnix == "" && c.ListenPipe == "" {
 		return fmt.Errorf("config: at least one of listen_tcp, listen_unix or listen_pipe must be set")
 	}

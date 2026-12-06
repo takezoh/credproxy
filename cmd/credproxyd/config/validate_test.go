@@ -69,7 +69,13 @@ func TestValidate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validate(tt.c)
+			// The daemon-wide budget is required at load time; these cases are
+			// about the other fields, so give them a valid one.
+			c := tt.c
+			if c.ResolveTimeoutSec == 0 {
+				c.ResolveTimeoutSec = 5
+			}
+			err := validate(c)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("validate() err = %v, wantErr %v", err, tt.wantErr)
 			}
