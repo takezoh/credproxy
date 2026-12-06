@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -184,6 +185,26 @@ func fetchEnv(ctx context.Context, socketPath, expectedExe, route, token string,
 	return env, nil
 }
 
+// brokerFailure carries the machine-readable reason the daemon reported, so the
+// caller can classify a failure without parsing text.
+type brokerFailure struct {
+	reason string
+	err    error
+}
+
+func (e *brokerFailure) Error() string { return e.err.Error() }
+func (e *brokerFailure) Unwrap() error { return e.err }
+
+// failureReason returns the reason carried by a broker failure, or the generic
+// resolution failure for anything else.
+func failureReason(err error) string {
+	var failure *brokerFailure
+	if errors.As(err, &failure) && failure.reason != "" {
+		return failure.reason
+	}
+	return "resolve_failed"
+}
+
 // brokerError extracts the machine-readable reason from a structured error
 // body when present, so callers see "op_rate_limited" instead of a bare 502.
 func brokerError(resp *http.Response) error {
@@ -193,7 +214,11 @@ func brokerError(resp *http.Response) error {
 		Reason string `json:"reason"`
 	}
 	if json.Unmarshal(body, &e) == nil && e.Reason != "" {
-		return fmt.Errorf("broker: %s (reason: %s)", e.Error, e.Reason)
+		return &brokerFailure{reason: e.Reason, err: fmt.Errorf("broker: %s (reason: %s)", e.Error, e.Reason)}
 	}
-	return fmt.Errorf("broker: status %d", resp.StatusCode)
+	reason := "resolve_failed"
+	if resp.StatusCode == http.StatusNotFound {
+		reason = "route_missing"
+	}
+	return &brokerFailure{reason: reason, err: fmt.Errorf("broker: status %d", resp.StatusCode)}
 }

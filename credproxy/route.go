@@ -194,7 +194,14 @@ func (h *routeHandler) errorHandler(w http.ResponseWriter, r *http.Request, err 
 // that a misbehaving hook cannot leak secrets through the client-facing response.
 func (h *routeHandler) writeCredentialError(w http.ResponseWriter, err error, fallback string) {
 	var re *ReasonError
-	if !errors.As(err, &re) {
+	reason := "resolve_failed"
+	if errors.As(err, &re) && re.Reason != "" {
+		reason = re.Reason
+	}
+	// The client keeps its own record; this line is the server-side half, so the
+	// two can be matched when a provider answers 401 upstream.
+	slog.Warn("credproxy: credential request failed", "route", h.routeLog, "reason", reason)
+	if re == nil {
 		http.Error(w, fallback, http.StatusBadGateway)
 		return
 	}

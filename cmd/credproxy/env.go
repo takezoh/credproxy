@@ -81,8 +81,9 @@ func runEnvCmd(args []string, stdout, stderr io.Writer) error {
 		return unavailableBroker(options, endpoint, err, stderr)
 	}
 	if err := fetchSelectedRoutes(ctx, options, endpoint, expectedExe, token, stdout, stderr); err != nil {
-		recordFailure("resolve_failed", time.Since(start))
-		return err
+		reason := failureReason(err)
+		recordFailure(reason, time.Since(start))
+		return fmt.Errorf("%s: %w", reason, err)
 	}
 	return nil
 }
@@ -104,6 +105,11 @@ func parseEnvOptions(args []string, stderr io.Writer) (envOptions, error) {
 	}
 	if *format != "sh" && *format != "json" && *format != "value" {
 		return envOptions{}, fmt.Errorf("--format must be sh, json or value")
+	}
+	// The sandbox cuts a command source at 30s and the daemon resolves inside its
+	// own (<=9s) budget, so the client must sit between the two.
+	if *timeoutSec < 1 || *timeoutSec > 25 {
+		return envOptions{}, fmt.Errorf("--timeout-sec must be 1..25")
 	}
 	// A single-value caller reads stdout as the credential itself, so the quiet
 	// shell-startup behavior (empty stdout, exit 0) would hand it an empty
@@ -192,7 +198,7 @@ func collectRouteEnvStrict(ctx context.Context, endpoint, expectedExe, token str
 	for _, route := range routes {
 		values, err := fetchRouteEnv(ctx, endpoint, expectedExe, route, token, timeout)
 		if err != nil {
-			return nil, fmt.Errorf("resolve_failed: route %s: %w", route, err)
+			return nil, fmt.Errorf("route %s: %w", route, err)
 		}
 		if values == nil {
 			return nil, fmt.Errorf("route %s does not serve env", route)

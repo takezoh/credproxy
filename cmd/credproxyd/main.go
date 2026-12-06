@@ -82,7 +82,7 @@ func serve(cfgPath string) error {
 	}
 
 	stores := newStoreRef()
-	routes := buildRoutes(cfg.Routes, stores)
+	routes := buildRoutes(cfg.Routes, stores, time.Duration(cfg.ResolveTimeoutSec)*time.Second)
 
 	// New binds the listeners. The SDK is initialized afterwards, so a restart
 	// never refuses a client's connection: a request that arrives during
@@ -153,10 +153,15 @@ func serve(cfgPath string) error {
 	return nil
 }
 
-func buildRoutes(cfgRoutes []config.Route, stores *storeRef) []credproxy.Route {
+func buildRoutes(cfgRoutes []config.Route, stores *storeRef, ceiling time.Duration) []credproxy.Route {
 	routes := make([]credproxy.Route, 0, len(cfgRoutes))
 	for _, r := range cfgRoutes {
+		// The daemon-wide budget is a ceiling for every provider, including
+		// script hooks, so one route cannot outwait the caller on its own.
 		timeout := time.Duration(r.HookTimeoutSec) * time.Second
+		if ceiling > 0 && (timeout == 0 || timeout > ceiling) {
+			timeout = ceiling
+		}
 		var provider credproxy.Provider = script.New(
 			trimPrefix(r.Path),
 			r.CredentialCommand,

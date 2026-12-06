@@ -130,6 +130,14 @@ Create `~/.config/credproxyd/config.toml`:
 listen_tcp      = "127.0.0.1:9787"
 auth_tokens_file = "~/.config/credproxyd/token"
 
+# Daemon-wide and required. Both apply to every route.
+# resolve_timeout_sec (1..9) bounds one provider resolution; a sandbox's command
+# source is cut at 30s and the client waits 10s by default, so the daemon must
+# finish inside the shorter wait. max_stale_sec (0..86400) is how long an
+# expired value may still be served after a failed refresh; 0 never serves one.
+resolve_timeout_sec = 5
+max_stale_sec       = 0
+
 [[route]]
 path                = "/anthropic"
 upstream            = "https://api.anthropic.com"
