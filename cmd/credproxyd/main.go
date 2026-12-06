@@ -100,7 +100,7 @@ func serve(cfgPath string) error {
 		return err
 	}
 
-	store, err := initializeStore(cfg)
+	store, err := openStore(cfg)
 	stores.publish(store, err)
 	if err != nil {
 		return err
@@ -216,6 +216,10 @@ func refreshAll(ctx context.Context, store *onepassword.Provider, credentials []
 		}
 	}
 }
+
+// openStore is the store initializer. It is a variable so a test can hold it
+// open and observe that the listeners are already bound while it runs.
+var openStore = initializeStore
 
 // initializeStore resolves the credential store after the listeners are bound.
 // A caller publishes the result through storeRef, so a failure reaches the
