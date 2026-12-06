@@ -30,6 +30,12 @@ type entry struct {
 	valid   bool
 }
 
+// MinSecretLength is the shortest value a downstream consumer substitutes.
+// A shorter value is skipped by the proxy rather than replaced, so passing one
+// on would turn a credential failure into a silently wrong request. Rejecting
+// it here keeps the failure visible to the caller.
+const MinSecretLength = 8
+
 // Provider shares cached references across every route of a daemon instance.
 type Provider struct {
 	resolver Resolver
@@ -72,6 +78,9 @@ func (p *Provider) Preload(ctx context.Context) error {
 		}
 		if value == "" {
 			return fmt.Errorf("preload %s: 1Password returned an empty value", name)
+		}
+		if len(value) < MinSecretLength {
+			return fmt.Errorf("preload %s: 1Password returned a value shorter than %d characters", name, MinSecretLength)
 		}
 		values[name] = entry{value: value, valid: true}
 	}
@@ -190,6 +199,9 @@ func (p *Provider) resolveSelected(ctx context.Context, selected []string) (map[
 		if value == "" {
 			return nil, fmt.Errorf("refresh %s: 1Password returned an empty value", name)
 		}
+		if len(value) < MinSecretLength {
+			return nil, fmt.Errorf("refresh %s: 1Password returned a value shorter than %d characters", name, MinSecretLength)
+		}
 		item := entry{value: value, valid: true}
 		if !spec.Preload {
 			item.expires = p.now().Add(spec.TTL)
@@ -206,6 +218,9 @@ func (p *Provider) resolve(ctx context.Context, name string, spec Credential) (s
 	}
 	if value == "" {
 		return "", fmt.Errorf("resolve %s: 1Password returned an empty value", name)
+	}
+	if len(value) < MinSecretLength {
+		return "", fmt.Errorf("resolve %s: 1Password returned a value shorter than %d characters", name, MinSecretLength)
 	}
 	e := entry{value: value, valid: true}
 	if !spec.Preload {
