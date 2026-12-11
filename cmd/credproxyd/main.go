@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -107,19 +106,6 @@ func serve(cfgPath string) error {
 		return err
 	}
 
-	if store != nil {
-		if every := refreshInterval(cfg.Credentials); every > 0 {
-			srv.RegisterPeriodic(credproxy.PeriodicJob{
-				Name:  "credential-refresh",
-				Every: every,
-				Run: func(ctx context.Context) error {
-					refreshAll(ctx, store, cfg.Credentials)
-					return nil
-				},
-			})
-		}
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var adminDone <-chan error
@@ -182,53 +168,6 @@ func buildRoutes(cfgRoutes []config.Route, stores *storeRef, ceiling time.Durati
 		})
 	}
 	return routes
-}
-
-// refreshInterval keeps the request path off the provider: values are refreshed
-// well before their TTL ends, so a steady-state request normally reads the
-// cache only. The shortest TTL wins, clamped so that a misconfiguration cannot
-// turn into a request storm.
-func refreshInterval(credentials []config.Credential) time.Duration {
-	shortest := time.Duration(0)
-	for _, item := range credentials {
-		if item.TTLSec <= 0 {
-			continue
-		}
-		ttl := time.Duration(item.TTLSec) * time.Second
-		if shortest == 0 || ttl < shortest {
-			shortest = ttl
-		}
-	}
-	if shortest == 0 {
-		return 0
-	}
-	every := shortest / 2
-	if every < time.Minute {
-		every = time.Minute
-	}
-	if every > 30*time.Minute {
-		every = 30 * time.Minute
-	}
-	return every
-}
-
-// refreshAll replaces each credential on its own lock. A failure is logged and
-// leaves the previous value in place; the next request still reads the cache
-// until the TTL ends.
-func refreshAll(ctx context.Context, store *onepassword.Provider, credentials []config.Credential) {
-	// One credential's slow provider must not delay the others' refresh. The
-	// resolver's limiter still bounds how many run at once.
-	var wg sync.WaitGroup
-	for _, item := range credentials {
-		wg.Add(1)
-		go func(item config.Credential) {
-			defer wg.Done()
-			if _, err := store.Refresh(ctx, item.Name); err != nil {
-				slog.Warn("credential refresh failed", "credential", item.Name, "error", err)
-			}
-		}(item)
-	}
-	wg.Wait()
 }
 
 // openStore is the store initializer. It is a variable so a test can hold it
