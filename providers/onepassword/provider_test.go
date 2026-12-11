@@ -69,6 +69,7 @@ func TestTTLCache(t *testing.T) {
 	now := time.Now()
 	p.SetClock(func() time.Time { return now })
 	for i := 0; i < 2; i++ {
+		now = now.Add(30 * time.Second)
 		v, err := p.Get(context.Background(), "a")
 		if err != nil || v != "first-secret" {
 			t.Fatalf("get = %q, %v", v, err)
@@ -78,10 +79,16 @@ func TestTTLCache(t *testing.T) {
 		t.Fatalf("calls = %d", f.calls["op://a"])
 	}
 	f.values["op://a"] = "second-secret"
-	now = now.Add(time.Minute)
+	now = now.Add(30 * time.Second)
 	v, err := p.Get(context.Background(), "a")
 	if err != nil || v != "second-secret" || f.calls["op://a"] != 2 {
 		t.Fatalf("expired get = %q, %v, calls=%d", v, err, f.calls["op://a"])
+	}
+	if _, err := p.Get(context.Background(), "a"); err != nil || f.calls["op://a"] != 2 {
+		t.Fatalf("cached get after expiry: calls=%d err=%v", f.calls["op://a"], err)
+	}
+	if err := p.RefreshMany(context.Background(), []string{"a"}, false); err != nil || f.calls["op://a"] != 3 {
+		t.Fatalf("explicit refresh before expiry: calls=%d err=%v", f.calls["op://a"], err)
 	}
 }
 
