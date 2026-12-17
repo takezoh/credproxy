@@ -394,19 +394,20 @@ type sdkResolver struct {
 	client  *sdk.Client
 }
 
-func newSDKResolver(client *sdk.Client) Resolver {
-	return &sdkResolver{client: client}
-}
-
 func (r *sdkResolver) Resolve(ctx context.Context, ref string) (string, error) {
 	c, err := r.acquire(ctx)
 	if err != nil {
 		return "", err
 	}
-	return r.resolveWith(ctx, c, ref)
+	value, err := r.resolveWith(ctx, c, ref)
+	if coreBroken(err) {
+		r.dropBroken(c)
+	}
+	return value, err
 }
 
-// acquire returns the current client, opening one when there is none.
+// acquire returns the current client, opening one when there is none. A core
+// that trapped while the client was being opened is dropped too.
 func (r *sdkResolver) acquire(ctx context.Context) (*sdk.Client, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -415,10 +416,27 @@ func (r *sdkResolver) acquire(ctx context.Context) (*sdk.Client, error) {
 	}
 	c, err := r.open(ctx)
 	if err != nil {
+		if coreBroken(err) {
+			r.release()
+		}
 		return nil, err
 	}
 	r.client = c
 	return c, nil
+}
+
+// dropBroken discards the core that trapped, so the next resolution opens a
+// client on a fresh one. Only the call holding the current client drops it, so
+// concurrent failures on one core release it once instead of dropping a core
+// that a later call has already opened.
+func (r *sdkResolver) dropBroken(c *sdk.Client) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.client != c {
+		return
+	}
+	r.release()
+	r.client = nil
 }
 
 // resolveWith keeps the parent client alive for the length of the call: its
