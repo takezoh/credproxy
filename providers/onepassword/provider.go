@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "unsafe" // for the //go:linkname to the SDK's core release
 
 	sdk "github.com/1password/onepassword-sdk-go"
 )
@@ -356,24 +357,41 @@ func (o *owner) call(ctx context.Context, req request) (result, error) {
 	}
 }
 
-// NewSDK opens the service account credential file once at daemon startup.
+// NewSDK builds the resolver for a service account token file and opens the
+// first client eagerly, so a bad token fails at daemon startup.
 func NewSDK(ctx context.Context, tokenPath string) (Resolver, error) {
-	token, err := readProtectedToken(tokenPath)
-	if err != nil {
-		return nil, fmt.Errorf("read protected 1Password token: %w", err)
+	open := func(ctx context.Context) (*sdk.Client, error) {
+		token, err := readProtectedToken(tokenPath)
+		if err != nil {
+			return nil, fmt.Errorf("read protected 1Password token: %w", err)
+		}
+		client, err := sdk.NewClient(ctx, sdk.WithServiceAccountToken(token), sdk.WithIntegrationInfo("credproxyd", "v1"))
+		token = ""
+		if err != nil {
+			return nil, fmt.Errorf("initialize 1Password SDK: %w", err)
+		}
+		return client, nil
 	}
-	client, err := sdk.NewClient(ctx, sdk.WithServiceAccountToken(token), sdk.WithIntegrationInfo("credproxyd", "v1"))
-	token = ""
+	r := &sdkResolver{open: open, release: releaseSDKCore}
+	client, err := open(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("initialize 1Password SDK: %w", err)
+		return nil, err
 	}
-	return newSDKResolver(client), nil
+	r.client = client
+	return r, nil
 }
 
 // sdkResolver retains the parent SDK client: SecretsAPI alone does not keep
 // the client's finalizer from releasing the underlying native client ID.
+//
+// open reads the token file and builds a client; release drops the shared SDK
+// core that the open clients run on. client is nil when a client must be
+// opened before the next resolution.
 type sdkResolver struct {
-	client *sdk.Client
+	open    func(context.Context) (*sdk.Client, error)
+	release func()
+	mu      sync.Mutex
+	client  *sdk.Client
 }
 
 func newSDKResolver(client *sdk.Client) Resolver {
@@ -381,6 +399,44 @@ func newSDKResolver(client *sdk.Client) Resolver {
 }
 
 func (r *sdkResolver) Resolve(ctx context.Context, ref string) (string, error) {
-	defer runtime.KeepAlive(r.client)
-	return r.client.Secrets().Resolve(ctx, ref)
+	c, err := r.acquire(ctx)
+	if err != nil {
+		return "", err
+	}
+	return r.resolveWith(ctx, c, ref)
 }
+
+// acquire returns the current client, opening one when there is none.
+func (r *sdkResolver) acquire(ctx context.Context) (*sdk.Client, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.client != nil {
+		return r.client, nil
+	}
+	c, err := r.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.client = c
+	return c, nil
+}
+
+// resolveWith keeps the parent client alive for the length of the call: its
+// finalizer releases the client ID the call uses.
+func (r *sdkResolver) resolveWith(ctx context.Context, c *sdk.Client, ref string) (string, error) {
+	defer runtime.KeepAlive(c)
+	return c.Secrets().Resolve(ctx, ref)
+}
+
+// coreBroken reports an error raised inside the shared WASM core instead of
+// one the 1Password API returned. wazero appends a stack trace to every trap
+// and to every panic it recovers, while the guest reports its own failures
+// (authentication, rate limits) as JSON without one. A trap unwinds the guest
+// stack without running its cleanup, so a lock held at that moment can stay
+// held in guest memory and the core never answers again.
+func coreBroken(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "\nwasm stack trace:")
+}
+
+//go:linkname releaseSDKCore github.com/1password/onepassword-sdk-go/internal.ReleaseCore
+func releaseSDKCore()
