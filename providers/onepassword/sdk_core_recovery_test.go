@@ -41,13 +41,19 @@ func (c *fakeCore) resolve(ctx context.Context, ref string) (string, error) {
 	}
 	if stall {
 		<-ctx.Done()
+	}
+	// The host HTTP call runs under the caller's context: a context that is
+	// already over, or that ends while the request is in flight, makes it
+	// fail and its panic unwinds the guest stack without its cleanup. So the
+	// core is poisoned from the moment a call arrives without a live context.
+	if err := ctx.Err(); err != nil {
 		c.mu.Lock()
 		c.poisoned = true
 		c.mu.Unlock()
 		if c.onTrap != nil {
 			c.onTrap()
 		}
-		return "", fmt.Errorf("%w%s", ctx.Err(), trapSuffix)
+		return "", fmt.Errorf("%w%s", err, trapSuffix)
 	}
 	if c.reportedError != nil {
 		if err := c.reportedError(); err != nil {
@@ -80,6 +86,7 @@ type fakeSDK struct {
 	mu            sync.Mutex
 	core          *fakeCore
 	stalls        int // cores created from now on trap on their first call
+	openDelay     time.Duration
 	failOpen      error
 	reportedError error
 	opens         int
@@ -89,8 +96,16 @@ type fakeSDK struct {
 
 func (f *fakeSDK) open(context.Context) (*sdk.Client, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.opens++
+	delay := f.openDelay
+	f.mu.Unlock()
+	// Compiling the SDK's WASM core does not look at the context, so a context
+	// that ends during an open does not shorten it either.
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.failOpen != nil {
 		return nil, f.failOpen
 	}
@@ -141,6 +156,14 @@ func (f *fakeSDK) setFailOpen(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failOpen = err
+}
+
+// setOpenDelay makes every later open take d. It stands for the SDK compiling
+// a fresh WASM core, which takes seconds and ignores the context.
+func (f *fakeSDK) setOpenDelay(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.openDelay = d
 }
 
 // awaitEntered waits until n calls have reached the current core, so a test can
@@ -340,6 +363,52 @@ func TestSDKResolverOpenFailureLeavesResolverUsable(t *testing.T) {
 	}
 	if opens, _ := f.counts(); opens != 2 {
 		t.Fatalf("opens = %d, want 2", opens)
+	}
+}
+
+// A resolution is bounded by resolve_timeout_sec (1..9 s) while the SDK
+// compiles a fresh WASM core without looking at the context (seconds). If the
+// replacement client is opened inside that budget, the budget is gone before
+// the resolution on the fresh core starts: it traps in the host HTTP call, its
+// core is dropped, and every later call opens and traps again. So the open
+// gets its own bound, and a call whose context is already over returns before
+// it can poison the fresh core.
+func TestSDKResolverReopensCoreOutsideCallBudget(t *testing.T) {
+	f := &fakeSDK{stalls: 1}
+	r := newFakeResolver(f)
+
+	if _, err := r.Resolve(deadlineContext(t), "op://test/item/field"); !coreBroken(err) {
+		t.Fatalf("interrupted resolution error = %v, want a wasm trap", err)
+	}
+	trappedOpens, trappedReleases := f.counts()
+
+	// Every open from here on costs more than a whole call's budget.
+	f.setOpenDelay(80 * time.Millisecond)
+	const calls = 10
+	const budget = 50 * time.Millisecond
+	failures := 0
+	for i := range calls {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		value, err := r.Resolve(ctx, "op://test/item/field")
+		cancel()
+		if err == nil {
+			if value != "synthetic-op://test/item/field" {
+				t.Fatalf("call %d: value = %q", i, value)
+			}
+			continue
+		}
+		failures++
+		if i > 0 {
+			t.Errorf("call %d after one trapped resolution: %v", i, err)
+		}
+	}
+	if failures > 1 {
+		t.Errorf("%d of %d calls failed after one trapped resolution, want at most 1", failures, calls)
+	}
+	opens, releases := f.counts()
+	if opens-trappedOpens != 1 || releases != trappedReleases {
+		t.Errorf("after the trap: opens = %d, releases = %d, want 1 open and no further release",
+			opens-trappedOpens, releases-trappedReleases)
 	}
 }
 
