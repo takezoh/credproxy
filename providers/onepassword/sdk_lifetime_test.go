@@ -28,7 +28,11 @@ func (s *blockingSecrets) Resolve(ctx context.Context, ref string) (string, erro
 func lifetimeResolver(api *blockingSecrets, released chan struct{}) Resolver {
 	client := &sdk.Client{SecretsAPI: api}
 	runtime.SetFinalizer(client, func(*sdk.Client) { close(released) })
-	return newSDKResolver(client)
+	return &sdkResolver{
+		open:    func(context.Context) (*sdk.Client, error) { return client, nil },
+		release: func() {},
+		client:  client,
+	}
 }
 
 func TestSDKResolverRetainsClientUntilResolveCompletes(t *testing.T) {

@@ -4,13 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-
-	sdk "github.com/1password/onepassword-sdk-go"
 )
 
 // Credential identifies a 1Password reference and its retention policy.
@@ -354,33 +351,4 @@ func (o *owner) call(ctx context.Context, req request) (result, error) {
 	case <-ctx.Done():
 		return result{}, ctx.Err()
 	}
-}
-
-// NewSDK opens the service account credential file once at daemon startup.
-func NewSDK(ctx context.Context, tokenPath string) (Resolver, error) {
-	token, err := readProtectedToken(tokenPath)
-	if err != nil {
-		return nil, fmt.Errorf("read protected 1Password token: %w", err)
-	}
-	client, err := sdk.NewClient(ctx, sdk.WithServiceAccountToken(token), sdk.WithIntegrationInfo("credproxyd", "v1"))
-	token = ""
-	if err != nil {
-		return nil, fmt.Errorf("initialize 1Password SDK: %w", err)
-	}
-	return newSDKResolver(client), nil
-}
-
-// sdkResolver retains the parent SDK client: SecretsAPI alone does not keep
-// the client's finalizer from releasing the underlying native client ID.
-type sdkResolver struct {
-	client *sdk.Client
-}
-
-func newSDKResolver(client *sdk.Client) Resolver {
-	return &sdkResolver{client: client}
-}
-
-func (r *sdkResolver) Resolve(ctx context.Context, ref string) (string, error) {
-	defer runtime.KeepAlive(r.client)
-	return r.client.Secrets().Resolve(ctx, ref)
 }
