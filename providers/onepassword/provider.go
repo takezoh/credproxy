@@ -4,14 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	_ "unsafe" // for the //go:linkname to the SDK's core release
-
-	sdk "github.com/1password/onepassword-sdk-go"
 )
 
 // Credential identifies a 1Password reference and its retention policy.
@@ -356,131 +352,3 @@ func (o *owner) call(ctx context.Context, req request) (result, error) {
 		return result{}, ctx.Err()
 	}
 }
-
-// NewSDK builds the resolver for a service account token file and opens the
-// first client eagerly, so a bad token fails at daemon startup.
-func NewSDK(ctx context.Context, tokenPath string) (Resolver, error) {
-	open := func(ctx context.Context) (*sdk.Client, error) {
-		token, err := readProtectedToken(tokenPath)
-		if err != nil {
-			return nil, fmt.Errorf("read protected 1Password token: %w", err)
-		}
-		client, err := sdk.NewClient(ctx, sdk.WithServiceAccountToken(token), sdk.WithIntegrationInfo("credproxyd", "v1"))
-		if err != nil {
-			return nil, fmt.Errorf("initialize 1Password SDK: %w", err)
-		}
-		return client, nil
-	}
-	r := &sdkResolver{open: open, release: releaseSDKCore}
-	client, err := open(ctx)
-	if err != nil {
-		return nil, err
-	}
-	r.client = client
-	return r, nil
-}
-
-// sdkResolver retains the parent SDK client: SecretsAPI alone does not keep
-// the client's finalizer from releasing the underlying native client ID.
-//
-// open reads the token file and builds a client; release drops the shared SDK
-// core that the open clients run on. client is nil when a client must be
-// opened before the next resolution.
-//
-// The SDK holds that core in one process-wide global with no lock of its own.
-// Everything that reads or replaces the global (building a client in open,
-// dropping it in release) happens under mu, and the daemon builds a single
-// resolver, so no other user of the SDK shares the process.
-type sdkResolver struct {
-	open    func(context.Context) (*sdk.Client, error)
-	release func()
-	mu      sync.Mutex
-	client  *sdk.Client
-}
-
-// openTimeout bounds building a client on a fresh core. The SDK compiles its
-// WASM core without looking at the context (seconds on a real host, while the
-// whole resolution is bounded by resolve_timeout_sec, 1..9 s), so the open
-// runs on a budget of its own instead of the caller's.
-const openTimeout = 30 * time.Second
-
-func (r *sdkResolver) Resolve(ctx context.Context, ref string) (string, error) {
-	c, err := r.acquire(ctx)
-	if err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		// A call that reaches the SDK with a context that is already over
-		// traps in the host HTTP request and poisons the core it uses. The
-		// core acquire just opened, or kept, stays usable for the next call.
-		return "", err
-	}
-	value, err := r.resolveWith(ctx, c, ref)
-	if coreBroken(err) {
-		r.dropBroken(c)
-	}
-	return value, err
-}
-
-// acquire returns the current client, opening one when there is none. The open
-// is detached from the caller's cancellation and bounded by openTimeout, so a
-// budget the caller has already spent cannot fail the open or leave the fresh
-// core trapped: the next resolution with a live context finds it ready. A core
-// that trapped while the client was being opened is dropped too.
-func (r *sdkResolver) acquire(ctx context.Context) (*sdk.Client, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.client != nil {
-		return r.client, nil
-	}
-	openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openTimeout)
-	defer cancel()
-	c, err := r.open(openCtx)
-	if err != nil {
-		if coreBroken(err) {
-			r.release()
-		}
-		return nil, err
-	}
-	r.client = c
-	return c, nil
-}
-
-// dropBroken discards the core that trapped, so the next resolution opens a
-// client on a fresh one. Only the call holding the current client drops it, so
-// concurrent failures on one core release it once instead of dropping a core
-// that a later call has already opened.
-func (r *sdkResolver) dropBroken(c *sdk.Client) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.client != c {
-		return
-	}
-	r.release()
-	r.client = nil
-}
-
-// resolveWith keeps the parent client alive for the length of the call: its
-// finalizer releases the client ID the call uses.
-func (r *sdkResolver) resolveWith(ctx context.Context, c *sdk.Client, ref string) (string, error) {
-	defer runtime.KeepAlive(c)
-	return c.Secrets().Resolve(ctx, ref)
-}
-
-// coreBroken reports an error raised inside the shared WASM core instead of
-// one the 1Password API returned. wazero appends a stack trace to every trap
-// and to every panic it recovers, while the guest reports its own failures
-// (authentication, rate limits) as JSON without one. A trap unwinds the guest
-// stack without running its cleanup, so a lock held at that moment can stay
-// held in guest memory and the core never answers again.
-func coreBroken(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "\nwasm stack trace:")
-}
-
-// releaseSDKCore drops the SDK's process-wide core, which the SDK exposes only
-// inside its internal package. It relies on the module being pinned to
-// onepassword-sdk-go v0.4.1 in go.mod: a version without ReleaseCore fails to
-// link, but one where the core is no longer process-wide would go unnoticed.
-//
-//go:linkname releaseSDKCore github.com/1password/onepassword-sdk-go/internal.ReleaseCore
-func releaseSDKCore()
