@@ -366,7 +366,6 @@ func NewSDK(ctx context.Context, tokenPath string) (Resolver, error) {
 			return nil, fmt.Errorf("read protected 1Password token: %w", err)
 		}
 		client, err := sdk.NewClient(ctx, sdk.WithServiceAccountToken(token), sdk.WithIntegrationInfo("credproxyd", "v1"))
-		token = ""
 		if err != nil {
 			return nil, fmt.Errorf("initialize 1Password SDK: %w", err)
 		}
@@ -387,6 +386,11 @@ func NewSDK(ctx context.Context, tokenPath string) (Resolver, error) {
 // open reads the token file and builds a client; release drops the shared SDK
 // core that the open clients run on. client is nil when a client must be
 // opened before the next resolution.
+//
+// The SDK holds that core in one process-wide global with no lock of its own.
+// Everything that reads or replaces the global (building a client in open,
+// dropping it in release) happens under mu, and the daemon builds a single
+// resolver, so no other user of the SDK shares the process.
 type sdkResolver struct {
 	open    func(context.Context) (*sdk.Client, error)
 	release func()
@@ -394,9 +398,21 @@ type sdkResolver struct {
 	client  *sdk.Client
 }
 
+// openTimeout bounds building a client on a fresh core. The SDK compiles its
+// WASM core without looking at the context (seconds on a real host, while the
+// whole resolution is bounded by resolve_timeout_sec, 1..9 s), so the open
+// runs on a budget of its own instead of the caller's.
+const openTimeout = 30 * time.Second
+
 func (r *sdkResolver) Resolve(ctx context.Context, ref string) (string, error) {
 	c, err := r.acquire(ctx)
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		// A call that reaches the SDK with a context that is already over
+		// traps in the host HTTP request and poisons the core it uses. The
+		// core acquire just opened, or kept, stays usable for the next call.
 		return "", err
 	}
 	value, err := r.resolveWith(ctx, c, ref)
@@ -406,7 +422,10 @@ func (r *sdkResolver) Resolve(ctx context.Context, ref string) (string, error) {
 	return value, err
 }
 
-// acquire returns the current client, opening one when there is none. A core
+// acquire returns the current client, opening one when there is none. The open
+// is detached from the caller's cancellation and bounded by openTimeout, so a
+// budget the caller has already spent cannot fail the open or leave the fresh
+// core trapped: the next resolution with a live context finds it ready. A core
 // that trapped while the client was being opened is dropped too.
 func (r *sdkResolver) acquire(ctx context.Context) (*sdk.Client, error) {
 	r.mu.Lock()
@@ -414,7 +433,9 @@ func (r *sdkResolver) acquire(ctx context.Context) (*sdk.Client, error) {
 	if r.client != nil {
 		return r.client, nil
 	}
-	c, err := r.open(ctx)
+	openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openTimeout)
+	defer cancel()
+	c, err := r.open(openCtx)
 	if err != nil {
 		if coreBroken(err) {
 			r.release()
@@ -456,5 +477,10 @@ func coreBroken(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "\nwasm stack trace:")
 }
 
+// releaseSDKCore drops the SDK's process-wide core, which the SDK exposes only
+// inside its internal package. It relies on the module being pinned to
+// onepassword-sdk-go v0.4.1 in go.mod: a version without ReleaseCore fails to
+// link, but one where the core is no longer process-wide would go unnoticed.
+//
 //go:linkname releaseSDKCore github.com/1password/onepassword-sdk-go/internal.ReleaseCore
 func releaseSDKCore()
