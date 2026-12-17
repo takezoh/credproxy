@@ -17,7 +17,8 @@ import (
 // and every later call on it fails with an unreachable error.
 type fakeCore struct {
 	mu       sync.Mutex
-	stall    bool // a call waits for its context to end, then traps
+	stall    bool          // a call waits for its context to end, then traps
+	latency  time.Duration // network time a host HTTP call needs
 	poisoned bool
 	entered  int
 	onTrap   func()
@@ -33,7 +34,7 @@ const (
 
 func (c *fakeCore) resolve(ctx context.Context, ref string) (string, error) {
 	c.mu.Lock()
-	poisoned, stall := c.poisoned, c.stall
+	poisoned, stall, latency := c.poisoned, c.stall, c.latency
 	c.entered++
 	c.mu.Unlock()
 	if poisoned {
@@ -41,6 +42,12 @@ func (c *fakeCore) resolve(ctx context.Context, ref string) (string, error) {
 	}
 	if stall {
 		<-ctx.Done()
+	}
+	if latency > 0 {
+		select {
+		case <-time.After(latency):
+		case <-ctx.Done():
+		}
 	}
 	// The host HTTP call runs under the caller's context: a context that is
 	// already over, or that ends while the request is in flight, makes it
@@ -61,6 +68,12 @@ func (c *fakeCore) resolve(ctx context.Context, ref string) (string, error) {
 		}
 	}
 	return "synthetic-" + ref, nil
+}
+
+func (c *fakeCore) setLatency(d time.Duration) {
+	c.mu.Lock()
+	c.latency = d
+	c.mu.Unlock()
 }
 
 func (c *fakeCore) enteredCount() int {
@@ -87,6 +100,7 @@ type fakeSDK struct {
 	core          *fakeCore
 	stalls        int // cores created from now on trap on their first call
 	openDelay     time.Duration
+	latency       time.Duration // network time a resolution on a new core needs
 	failOpen      error
 	reportedError error
 	opens         int
@@ -111,6 +125,7 @@ func (f *fakeSDK) open(context.Context) (*sdk.Client, error) {
 	}
 	if f.core == nil {
 		f.core = &fakeCore{
+			latency: f.latency,
 			onTrap: func() {
 				f.mu.Lock()
 				f.traps++
@@ -164,6 +179,20 @@ func (f *fakeSDK) setOpenDelay(d time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.openDelay = d
+}
+
+// setLatency makes the current core and every core opened from now on need d
+// of network time per resolution. A resolution whose context ends during that
+// time traps in the host HTTP call and poisons the core, the way a timed out
+// resolution against the real service does.
+func (f *fakeSDK) setLatency(d time.Duration) {
+	f.mu.Lock()
+	f.latency = d
+	core := f.core
+	f.mu.Unlock()
+	if core != nil {
+		core.setLatency(d)
+	}
 }
 
 // awaitEntered waits until n calls have reached the current core, so a test can
@@ -227,6 +256,18 @@ func newFakeResolver(f *fakeSDK) Resolver {
 	return &sdkResolver{open: f.open, release: f.release}
 }
 
+// newWarmResolver returns a resolver that already holds a client, the way NewSDK
+// leaves it after a successful startup open. A resolution on it therefore runs
+// on the caller's own context.
+func newWarmResolver(t *testing.T, f *fakeSDK) Resolver {
+	t.Helper()
+	c, err := f.open(context.Background())
+	if err != nil {
+		t.Fatalf("startup open: %v", err)
+	}
+	return &sdkResolver{open: f.open, release: f.release, client: c}
+}
+
 // deadlineContext returns a context that ends quickly enough to be used as the
 // deadline of a call expected to trap inside the core.
 func deadlineContext(t *testing.T) context.Context {
@@ -238,7 +279,7 @@ func deadlineContext(t *testing.T) context.Context {
 
 func TestSDKResolverRecoversAfterInterruptedResolution(t *testing.T) {
 	f := &fakeSDK{stalls: 1}
-	r := newFakeResolver(f)
+	r := newWarmResolver(t, f)
 
 	if _, err := r.Resolve(deadlineContext(t), "op://test/item/field"); !coreBroken(err) {
 		t.Fatalf("interrupted resolution error = %v, want a wasm trap", err)
@@ -259,7 +300,7 @@ func TestSDKResolverRecoversAfterInterruptedResolution(t *testing.T) {
 // different credential failed from then on until the daemon restarted.
 func TestProviderResolvesAnotherCredentialAfterInterruptedResolution(t *testing.T) {
 	f := &fakeSDK{stalls: 1}
-	p, err := New(newFakeResolver(f), []Credential{
+	p, err := New(newWarmResolver(t, f), []Credential{
 		{Name: "a", Ref: "op://test/a/secret", TTL: time.Hour},
 		{Name: "b", Ref: "op://test/b/secret", TTL: time.Hour},
 	})
@@ -308,7 +349,7 @@ func TestSDKResolverKeepsCoreOnReportedError(t *testing.T) {
 // release it once, not drop the fresh core the next resolution opens.
 func TestSDKResolverReleasesOnePoisonedCoreOnce(t *testing.T) {
 	f := &fakeSDK{stalls: 1}
-	r := newFakeResolver(f)
+	r := newWarmResolver(t, f)
 
 	// Both calls are in flight on one core when their contexts end.
 	failCtx, fail := context.WithCancel(context.Background())
@@ -375,7 +416,7 @@ func TestSDKResolverOpenFailureLeavesResolverUsable(t *testing.T) {
 // it can poison the fresh core.
 func TestSDKResolverReopensCoreOutsideCallBudget(t *testing.T) {
 	f := &fakeSDK{stalls: 1}
-	r := newFakeResolver(f)
+	r := newWarmResolver(t, f)
 
 	if _, err := r.Resolve(deadlineContext(t), "op://test/item/field"); !coreBroken(err) {
 		t.Fatalf("interrupted resolution error = %v, want a wasm trap", err)
